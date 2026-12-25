@@ -23,6 +23,10 @@ typedef struct VkfiState {
     uint32_t epoch,current;
 } VkfiState;
 
+static inline VkExtent2D vkfi_grid(VkExtent2D size) {
+    return (VkExtent2D){size.width/8+(size.width%8!=0),size.height/8+(size.height%8!=0)};
+}
+
 static inline void vkfi_reset(VkfiState *s) { s->last_us=0; }
 
 static inline bool vkfi_advance(VkfiState *s,uint32_t epoch,uint64_t now_us) {
@@ -86,7 +90,7 @@ static inline bool vkfi_capture(VkfiState *s,const VkfiResources *r,VkCommandBuf
     edges[2]=vkfi_edge(r->vectors,VK_IMAGE_LAYOUT_UNDEFINED,color,0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     vkCmdPipelineBarrier(cmd,graphics|transfer,graphics|transfer,0,0,NULL,0,NULL,pair?3:2,edges);
     if(!pair)return false;
-    VkExtent2D tiles={r->extent.width/8,r->extent.height/8};
+    VkExtent2D tiles=vkfi_grid(r->extent);
     vkfi_draw(r,cmd,r->estimate,r->vector_target,tiles,r->sets[s->current]);
     edges[0]=vkfi_edge(r->vectors,color,read,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
     vkCmdPipelineBarrier(cmd,graphics,graphics,0,0,NULL,0,NULL,1,edges);

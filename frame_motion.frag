@@ -16,7 +16,9 @@ float cost(vec2 p, vec2 v, vec2 px) {
 }
 void main() {
     vec2 px=1.0/vec2(textureSize(current,0));
-    vec2 p=gl_FragCoord.xy*8.0*px;
+    // Keep tile centers aligned with normalized sampling of the motion field
+    // when the last row or column is partial (for example, 960x540).
+    vec2 p=gl_FragCoord.xy/vec2((textureSize(current,0)+7)/8);
     vec2 best=vec2(0);
     float initial=cost(p,best,px), score=initial;
     if(initial>0.012) {

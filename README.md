@@ -25,9 +25,10 @@ graphics queue. Create the following resources once and keep them alive
 until the last submission completes.
 
 * Two full-resolution, single-sample linear UNORM color images with sampled
-  and transfer source/destination usage. Output dimensions must be multiples
-  of eight. Use matching formats for history, output and motion.
-* One 1/8-width, 1/8-height RGBA8 UNORM motion image with color attachment
+  and transfer source/destination usage. Use matching formats for history,
+  output and motion.
+* One RGBA8 UNORM motion image sized by vkfi_grid (round up each
+  dimension to the next whole tile) with color attachment
   and sampled usage. Bind all images with linear filtering and edge clamp.
 * Two immutable descriptor sets. Set i binds history[i XOR 1], history[i]
   and motion at combined image sampler bindings 0, 1 and 2 of set 0.
