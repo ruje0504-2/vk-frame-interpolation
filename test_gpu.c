@@ -137,6 +137,14 @@ static void card(float x,float y,float t,float rgb[3]) {
     }
     rgb[0]=texture(x,y,4);rgb[1]=texture(x,y,5);rgb[2]=texture(x,y,6);
 }
+/* The chart a host renderer's own fixture uses: a wrapping red ramp, a row
+ * ramp and 8 pixel stripes, moving 16 pixels per interval. */
+static void chart(float x,float y,float t,float rgb[3]) {
+    const unsigned px=(unsigned)x,offset=(unsigned)(16.f*t);
+    rgb[0]=(float)(uint8_t)(px*2-offset*2)/255.f;
+    rgb[1]=(float)(uint8_t)((unsigned)y*4)/255.f;
+    rgb[2]=((px-offset)&8)?240.f/255.f:16.f/255.f;
+}
 static void draw(uint8_t *out,Scene *scene,float t) {
     for(unsigned y=0;y<H;y++)for(unsigned x=0;x<W;x++) {
         float rgb[3];
@@ -321,6 +329,21 @@ static void check(unsigned mode) {
     CHECK(frame(card,1,epoch,now+66666,30,60)==1);
     CHECK(!memcmp(pixels,pixels+BYTES,BYTES));
     CHECK(frame(pan,0,epoch+1,now+100000,30,60)==0);
+    /* Host fixture contract: the stripes land on the half step exactly and the
+     * red ramp shows each phase. Both endpoints have identical stripes there,
+     * so a plain blend cannot pass. */
+    CHECK(frame(chart,0,epoch+2,now+200000,30,60)==0);
+    CHECK(frame(chart,1,epoch+2,now+233333,30,60)==1);
+    for(unsigned y=0;y<H;y++)for(unsigned x=32;x<72;x++) {
+        const uint8_t *mid=pixels+BYTES+4*(y*W+x);
+        CHECK(abs(mid[0]-((int)x-8)*2)<=1 && mid[2]==(((x-8)&8)?240:16));
+    }
+    CHECK(frame(chart,0,epoch+3,now+400000,20,60)==0);
+    CHECK(frame(chart,1,epoch+3,now+450000,20,60)==2);
+    for(unsigned y=0;y<H;y++) {
+        const unsigned at=4*(y*W+57);
+        CHECK(abs(pixels[BYTES+at]-103)<=1 && abs(pixels[3*BYTES+at]-93)<=1);
+    }
 }
 
 int main(int argc,char **argv) {

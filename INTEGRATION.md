@@ -120,8 +120,8 @@ the display refresh rate.
 test-history checks grids, pairing, cadence and present spacing on the
 CPU. test-gpu needs a Vulkan loader and any device, a software rasterizer
 included, and is reported as skipped without one. It renders panning,
-out-of-range, occlusion, overlay, still and cut scenes in all three modes
-and compares every image with the known intermediate picture.
+out-of-range, occlusion, overlay, still, cut and striped chart scenes in
+all three modes and compares every image with the known intermediate picture.
 
 ## Backends and license
 
