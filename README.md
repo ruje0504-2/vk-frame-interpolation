@@ -51,3 +51,12 @@ The search covers up to 30 pixels of endpoint displacement per axis.
 Fast motion, occlusion, changing overlays and repetitive patterns can
 produce errors. Frame generation adds presentation latency. It does not
 increase simulation frequency or change the display refresh rate.
+
+## Backends and license
+
+The recorder uses Vulkan command types. An application with a compatible
+command translation layer can route those operations to another GPU API.
+The application supplies the backend and shader conversion tools. This
+repository contains no platform SDK, game assets or runtime binaries.
+
+Released under the [MIT License](LICENSE).
