@@ -1,0 +1,36 @@
+#version 450
+// One vector per 8x8 output tile. Search symmetrically about the
+// intermediate time, so no forward splat or hole-filling pass is needed.
+layout(binding=0) uniform sampler2D previous;
+layout(binding=1) uniform sampler2D current;
+layout(location=0) out vec4 motion;
+
+float difference(vec2 p, vec2 v) {
+    vec3 delta=textureLod(previous,p-v,0).rgb-textureLod(current,p+v,0).rgb;
+    return dot(abs(delta),vec3(0.25,0.5,0.25));
+}
+float cost(vec2 p, vec2 v, vec2 px) {
+    vec2 a=px*vec2(2.5,2.5), b=vec2(a.x,-a.y);
+    return (difference(p,v)*2.0+difference(p-a,v)+difference(p+a,v)
+          +difference(p-b,v)+difference(p+b,v))/6.0;
+}
+void main() {
+    vec2 px=1.0/vec2(textureSize(current,0));
+    vec2 p=gl_FragCoord.xy*8.0*px;
+    vec2 best=vec2(0);
+    float initial=cost(p,best,px), score=initial;
+    if(initial>0.012) {
+        for(int stepSize=8;stepSize>=1;stepSize/=2) {
+            if(score<0.002)break;
+            vec2 center=best;
+            for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
+                if(i==0 && j==0)continue;
+                vec2 v=center+vec2(i,j)*float(stepSize);
+                float error=cost(p,v*px,px)+0.001*length(v);
+                if(error<score){best=v;score=error;}
+            }
+        }
+    }
+    float confidence=(1.0-smoothstep(0.035,0.12,score))*smoothstep(0.1,0.6,(initial-score)/max(initial,0.012));
+    motion=vec4((best+16.0)/255.0,confidence,1.0);
+}

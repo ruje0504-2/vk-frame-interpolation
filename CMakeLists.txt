@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+project(vkfi LANGUAGES C)
+find_path(VULKAN_HEADERS vulkan/vulkan_core.h HINTS "$ENV{VULKAN_SDK}/include" REQUIRED)
+find_program(GLSLANG glslangValidator REQUIRED)
+find_program(SPIRV_VAL spirv-val REQUIRED)
+add_library(vkfi INTERFACE)
+target_compile_features(vkfi INTERFACE c_std_11)
+target_include_directories(vkfi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}" "${VULKAN_HEADERS}")
+foreach(stage frame_motion frame_midpoint)
+  set(out "${CMAKE_CURRENT_BINARY_DIR}/${stage}.spv")
+  add_custom_command(OUTPUT "${out}"
+    COMMAND "${GLSLANG}" --target-env vulkan1.2 -V "${CMAKE_CURRENT_SOURCE_DIR}/${stage}.frag" -o "${out}"
+    COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${out}"
+    DEPENDS "${stage}.frag" VERBATIM)
+  add_custom_target(${stage} ALL DEPENDS "${out}")
+endforeach()
+enable_testing()
+add_executable(test-history test_history.c)
+target_link_libraries(test-history PRIVATE vkfi)
+target_compile_options(test-history PRIVATE -UNDEBUG)
+add_test(NAME history COMMAND test-history)
