@@ -147,6 +147,13 @@ static void chart(float x,float y,float t,float rgb[3]) {
     rgb[1]=(float)(uint8_t)((unsigned)y*4)/255.f;
     rgb[2]=((px-offset)&8)?240.f/255.f:16.f/255.f;
 }
+/* A detailed picture whose channels all move by whole 8-bit steps between
+ * the two real frames, as in a slow fade or temporal dither. */
+static int drift_steps;
+static void drift(float x,float y,float t,float rgb[3]) {
+    for(unsigned c=0;c<3;c++)
+        rgb[c]=(float)((int)(texture(x,y,11+c)*250.f)+(t>0.5f?drift_steps:0))/255.f;
+}
 static void draw(uint8_t *out,Scene *scene,float t) {
     for(unsigned y=0;y<H;y++)for(unsigned x=0;x<W;x++) {
         float rgb[3];
@@ -307,6 +314,20 @@ static void check(unsigned mode) {
         now+=200000;
     }
     pan_vertical=0;
+    /* One or two 8-bit steps in either direction count as unchanged in both
+     * precisions, so the real picture passes through byte for byte. Three
+     * steps always blend. */
+    static const int drifts[]={1,2,-2,3,-3};
+    for(unsigned i=0;i<sizeof(drifts)/sizeof(*drifts);i++,epoch++) {
+        drift_steps=drifts[i];
+        CHECK(frame(drift,0,epoch,now,30,60)==0);
+        CHECK(frame(drift,1,epoch,now+33333,30,60)==1);
+        unsigned kept=0;
+        for(unsigned at=0;at<W*H;at++)kept+=!memcmp(pixels+4*at,pixels+BYTES+4*at,4);
+        printf("mode %u drift of %+d steps: %u of %u pixels pass through\n",mode,drift_steps,kept,(unsigned)(W*H));
+        CHECK(abs(drift_steps)<3?kept==W*H:!kept);
+        now+=200000;
+    }
     /* Three images per interval land on thirds, in order. */
     pan_speed=18;
     CHECK(frame(pan,0,epoch,now,20,60)==0);
@@ -431,6 +452,6 @@ int main(int argc,char **argv) {
         check(mode);
         teardown();
     }
-    puts("GPU interpolation passed pan, thirds, out-of-range, occlusion, overlay, still and cut checks");
+    puts("GPU interpolation passed pan, drift, thirds, out-of-range, occlusion, overlay, still and cut checks");
     return 0;
 }

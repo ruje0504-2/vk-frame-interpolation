@@ -92,8 +92,10 @@ during bilinear filtering. **Update both shaders together** when moving from
 the fixed-scale encoding. For phase f the
 interpolation pass reads the older frame at p - 2fv and the newer at
 p + 2(1-f)v and mixes them by f. Pixels that did not change stay byte
-exact. If the two reads disagree, confidence is low or a read leaves the
-picture, the midpoint uses both original RGB samples for small changes.
+exact. A largest channel difference of up to two 8-bit steps counts as
+unchanged in both precisions. If the two reads disagree, confidence is low
+or a read leaves the picture, the midpoint uses both original RGB samples
+for small changes.
 The older sample's weight falls from 0.5 to zero as the largest channel
 difference rises from 0.07 to 0.25. High-contrast edges keep the newer
 sample. Other phases keep the nearer endpoint for unreliable matches.

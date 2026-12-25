@@ -4,10 +4,16 @@
 #define VALUE float16_t
 #define RGB f16vec3
 #define RGBA f16vec4
+// Half precision holds an 8-bit channel to within 2^-11 in any rounding
+// mode. A two-step difference (2/255) then reads as at most 0.0089 and
+// three steps as at least 0.0107. Split them at 2.5/255 so the same pixels
+// pass through as with the FP32 comparison.
+#define STILL float16_t(0.0098)
 #else
 #define VALUE float
 #define RGB vec3
 #define RGBA vec4
+#define STILL VALUE(0.008)
 #endif
 layout(push_constant) uniform Config { vec2 grid; float phase; float fast; } cfg;
 layout(binding=0) uniform sampler2D previous;
@@ -24,7 +30,7 @@ void main() {
     RGBA now=RGBA(texelFetch(current,pixel,0));
     RGBA old=RGBA(texelFetch(previous,pixel,0));
     VALUE change=error(old.rgb,now.rgb);
-    if(change<=VALUE(0.008)) {
+    if(change<=STILL) {
         colour=vec4(now);
         return;
     }
