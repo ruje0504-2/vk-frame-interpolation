@@ -19,12 +19,13 @@ until the last submission completes. test_gpu.c builds the same set.
   frame_midpoint and a motion-sized viewport for frame_motion. Both use a
   compatible render pass with initial and final COLOR_ATTACHMENT_OPTIMAL.
   The vertex stage is yours. test_fullscreen.vert is a sample.
-  Compile frame_motion.frag with `-DVKFI_MIXED_PRECISION=1` for the optional
-  mixed variant. It requires enabled Vulkan `shaderFloat16`. Sample coordinates,
-  vector search, candidate comparisons, confidence and final synthesis stay
-  FP32. Sampled colours and local matching costs use FP16. The descriptor
-  layout, UNORM images and push constants stay the same. Keep the default
-  shader for unsupported devices and benchmark each grid density separately.
+  Compile frame_motion.frag and frame_midpoint.frag with
+  `-DVKFI_MIXED_PRECISION=1` for the optional mixed variants. These require
+  enabled Vulkan `shaderFloat16`. Keep the default shaders for devices without
+  this feature. Each stage can fall back independently. Coordinates, vector
+  decoding, candidate ranking and motion confidence use FP32. Sampled colours,
+  local costs and per-pixel blending use FP16. Resource layouts are unchanged.
+  Benchmark each grid density separately.
 * Output images with color attachment and both transfer usages. Supply a
   framebuffer matching each output. final_layout is PRESENT_SRC_KHR,
   TRANSFER_SRC_OPTIMAL or COLOR_ATTACHMENT_OPTIMAL.
@@ -82,14 +83,19 @@ carry the fence that recycles command storage. vkfi_capture is the fixed
 
 ## Phases
 
-The motion pass searches each tile symmetrically about the halfway time
-and stores a half displacement v and a confidence. For phase f the
+The motion pass searches each tile symmetrically about the halfway time.
+It tests the centre and up to 24 offsets. Steps of 8 and 4 pixels search
+eight directions, while steps of 2 and 1 refine along the axes. The motion
+image stores half displacement v in pixels and confidence c in B. RG stores
+`(128 + (2 + 6*c) * v) / 255` so low-confidence neighbours have less influence
+during bilinear filtering. **Update both shaders together** when moving from
+the fixed-scale encoding. For phase f the
 interpolation pass reads the older frame at p - 2fv and the newer at
 p + 2(1-f)v and mixes them by f. Pixels that did not change stay byte
 exact. If the two reads disagree, confidence is low or a read leaves the
 picture, the midpoint uses both original RGB samples for small changes.
 The older sample's weight falls from 0.5 to zero as the largest channel
-difference rises from 0.06 to 0.22. High-contrast edges keep the newer
+difference rises from 0.07 to 0.25. High-contrast edges keep the newer
 sample. Other phases keep the nearer endpoint for unreliable matches.
 
 ## Timing

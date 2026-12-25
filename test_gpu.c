@@ -123,9 +123,10 @@ static float octave(float x,float y,float cell,unsigned seed) {
 static float texture(float x,float y,unsigned seed) {
     return 0.1f+0.8f*(octave(x,y,64,seed)*8+octave(x,y,32,seed+1)*4+octave(x,y,16,seed+2)*2+octave(x,y,8,seed+3))/15.f;
 }
-static float pan_speed;
+static float pan_speed,pan_vertical;
 static void pan(float x,float y,float t,float rgb[3]) {
     const float u=x-pan_speed*t;
+    y-=pan_vertical*t;
     rgb[0]=texture(u,y,1);rgb[1]=texture(u,y,2);rgb[2]=texture(u,y,3);
 }
 /* A bright card crossing a static, detailed background, with a fixed overlay. */
@@ -243,7 +244,7 @@ static void build(const char *directory,unsigned mode) {
         CHECK(vkCreateDescriptorPool(device,&di,NULL,&pool)==VK_SUCCESS);
         vertex=shader(directory,"test_fullscreen");
         motion=shader(directory,mixed?"frame_motion_mixed":"frame_motion");
-        midpoint=shader(directory,"frame_midpoint");
+        midpoint=shader(directory,mixed?"frame_midpoint_mixed":"frame_midpoint");
     } else CHECK(vkResetDescriptorPool(device,pool,0)==VK_SUCCESS);
     const VkPipelineLayout layout=resources.layout;
     resources=(VkfiResources){.extent=size,.grid=grid,.performance=mode==2,
@@ -291,6 +292,21 @@ static void check(unsigned mode) {
         else CHECK(moved<=held+0.05);
         now+=200000;
     }
+    /* The coarse search must still reach all four diagonal quadrants. */
+    static const float diagonal[]={8,16,24,-16};
+    for(unsigned i=0;i<4;i++,epoch++) {
+        pan_speed=i==2?-diagonal[i]:diagonal[i];
+        pan_vertical=i==1?-diagonal[i]:diagonal[i];
+        CHECK(frame(pan,0,epoch,now,30,60)==0);
+        CHECK(frame(pan,1,epoch,now+33333,30,60)==1);
+        const double moved=compare(1,pan,0.5f,inner,NULL);
+        const double held=compare(2,pan,0.5f,inner,NULL);
+        printf("mode %u diagonal %.0f,%.0f: mean error %.2f (unwarped %.2f)\n",
+               mode,pan_speed,pan_vertical,moved,held);
+        CHECK(moved<held*(fabsf(pan_speed)>20?0.35:0.20));
+        now+=200000;
+    }
+    pan_vertical=0;
     /* Three images per interval land on thirds, in order. */
     pan_speed=18;
     CHECK(frame(pan,0,epoch,now,20,60)==0);

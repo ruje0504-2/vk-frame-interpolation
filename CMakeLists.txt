@@ -15,12 +15,14 @@ foreach(source frame_motion.frag frame_midpoint.frag test_fullscreen.vert)
     DEPENDS "${source}" VERBATIM)
   add_custom_target(${stage} ALL DEPENDS "${out}")
 endforeach()
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/frame_motion_mixed.spv"
-  COMMAND "${GLSLANG}" --target-env vulkan1.2 -V -DVKFI_MIXED_PRECISION=1
-          "${CMAKE_CURRENT_SOURCE_DIR}/frame_motion.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/frame_motion_mixed.spv"
-  COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${CMAKE_CURRENT_BINARY_DIR}/frame_motion_mixed.spv"
-  DEPENDS frame_motion.frag VERBATIM)
-add_custom_target(frame_motion_mixed ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/frame_motion_mixed.spv")
+foreach(stage frame_motion frame_midpoint)
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
+    COMMAND "${GLSLANG}" --target-env vulkan1.2 -V -DVKFI_MIXED_PRECISION=1
+            "${CMAKE_CURRENT_SOURCE_DIR}/${stage}.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
+    COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
+    DEPENDS ${stage}.frag VERBATIM)
+  add_custom_target(${stage}_mixed ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv")
+endforeach()
 enable_testing()
 add_executable(test-history test_history.c)
 target_link_libraries(test-history PRIVATE vkfi)
@@ -34,7 +36,7 @@ if(VULKAN_LOADER)
   if(NOT MSVC)
     target_link_libraries(test-gpu PRIVATE m)
   endif()
-  add_dependencies(test-gpu frame_motion frame_motion_mixed frame_midpoint test_fullscreen)
+  add_dependencies(test-gpu frame_motion frame_motion_mixed frame_midpoint frame_midpoint_mixed test_fullscreen)
   add_test(NAME gpu COMMAND test-gpu "${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME gpu-mixed COMMAND test-gpu "${CMAKE_CURRENT_BINARY_DIR}" --mixed)
   set_tests_properties(gpu gpu-mixed PROPERTIES SKIP_RETURN_CODE 77)

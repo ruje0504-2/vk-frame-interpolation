@@ -33,18 +33,24 @@ void main() {
     vec2 p=gl_FragCoord.xy/cfg.grid;
     vec2 best=vec2(0);
     float initial=cost(p,best,px), score=initial;
+    // Keep all eight coarse directions for fast diagonal motion. At the
+    // last two scales refine on the four axes, 25 scores including zero.
+    const vec2 offsets[8]=vec2[8](vec2(0,-1),vec2(-1,0),vec2(1,0),vec2(0,1),
+                                  vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
     if(initial>0.012) {
         for(int stepSize=8;stepSize>=1;stepSize/=2) {
-            if(score<0.002)break;
             vec2 center=best;
-            for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
-                if(i==0 && j==0)continue;
-                vec2 v=center+vec2(i,j)*float(stepSize);
-                float error=cost(p,v*px,px)+0.001*length(v);
+            int candidates=stepSize>=4 ? 8 : 4;
+            for(int i=0;i<candidates;i++) {
+                vec2 v=center+offsets[i]*float(stepSize);
+                float error=cost(p,v*px,px)+0.0011*length(v);
                 if(error<score){best=v;score=error;}
             }
         }
     }
     float confidence=(1.0-smoothstep(0.035,0.12,score))*smoothstep(0.1,0.6,(initial-score)/max(initial,0.012));
-    motion=vec4((best+16.0)/255.0,confidence,1.0);
+    // Premultiply before hardware bilinear interpolation. A small floor
+    // keeps weak neighbours from amplifying RG8 quantization at edges.
+    float scale=2.0+6.0*confidence;
+    motion=vec4((best*scale+128.0)/255.0,confidence,1.0);
 }
