@@ -15,13 +15,18 @@ void main() {
     vec4 now=textureLod(current,p,0);
     vec4 old=textureLod(previous,p,0);
     vec3 flow=textureLod(vectors,p,0).rgb;
-    // Where nothing can be warped, hold the nearer real image. With two
-    // intermediate images the first keeps the old frame and the second
-    // shows the new one, so such regions still advance at an even pace.
-    vec4 rest=cfg.phase<0.5?old:now;
-    if(error(old.rgb,now.rgb)<=0.008) {
+    float change=error(old.rgb,now.rgb);
+    if(change<=0.008) {
         colour=now;
         return;
+    }
+    // Weak motion matches used to advance straight to the next endpoint
+    // and hold for two refreshes. Ease small changes through the midpoint,
+    // fading back to the nearer real frame across high-contrast edges.
+    vec4 rest=cfg.phase<0.5?old:now;
+    if(cfg.phase==0.5) {
+        float history=0.5*(1.0-smoothstep(0.06,0.22,change));
+        rest.rgb=mix(now.rgb,old.rgb,history);
     }
     if(flow.z<0.002) {
         colour=rest;
@@ -32,10 +37,9 @@ void main() {
     vec2 to=p+v*(2.0*(1.0-cfg.phase));
     vec4 a=textureLod(previous,from,0);
     vec4 b=textureLod(current,to,0);
-    // Prefer unwarped stationary detail (including HUD glyphs). At a cut
-    // or a disocclusion, use a real image instead of a double exposure.
+    // Only warp where the projected samples agree.
     float agree=1.0-smoothstep(0.035,0.16,error(a.rgb,b.rgb));
-    float changed=smoothstep(0.008,0.055,error(old.rgb,now.rgb));
+    float changed=smoothstep(0.008,0.055,change);
     float weight=flow.z*agree*changed;
     if(any(lessThan(min(from,to),vec2(0)))||any(greaterThan(max(from,to),vec2(1))))weight=0.0;
     colour=mix(rest,mix(a,b,cfg.phase),weight);

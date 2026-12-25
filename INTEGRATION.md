@@ -86,10 +86,11 @@ The motion pass searches each tile symmetrically about the halfway time
 and stores a half displacement v and a confidence. For phase f the
 interpolation pass reads the older frame at p - 2fv and the newer at
 p + 2(1-f)v and mixes them by f. Pixels that did not change stay byte
-exact. Where the two reads disagree, the tile has no confident vector or
-a read leaves the picture, it shows a real frame instead of a blend: the
-newer one for f of 1/2 or more, the older one below. With two images per
-interval such regions therefore still step at an even pace.
+exact. If the two reads disagree, confidence is low or a read leaves the
+picture, the midpoint uses both original RGB samples for small changes.
+The older sample's weight falls from 0.5 to zero as the largest channel
+difference rises from 0.06 to 0.22. High-contrast edges keep the newer
+sample. Other phases keep the nearer endpoint for unreliable matches.
 
 ## Timing
 

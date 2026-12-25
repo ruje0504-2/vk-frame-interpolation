@@ -276,8 +276,7 @@ static void check(unsigned mode) {
     uint64_t now=1000;
     uint32_t epoch=mode*16+1;
     unsigned worst=0;
-    /* Whole and odd pixel pans up to the end of the search range. Slow
-     * pans change too little to warp and must not get worse than the new frame. */
+    /* Slow pans must advance at the midpoint even for weak motion matches. */
     static const float speeds[]={16,15,9,-21,29,3,1};
     for(unsigned i=0;i<sizeof(speeds)/sizeof(*speeds);i++,epoch++) {
         pan_speed=speeds[i];
@@ -288,6 +287,7 @@ static void check(unsigned mode) {
         printf("mode %u pan %+5.1f px: mean error %.2f (unwarped %.2f), worst %u\n",mode,speeds[i],moved,held,worst);
         if(fabsf(speeds[i])>=9 && fabsf(speeds[i])<=21)CHECK(moved<1.5 && moved<held*0.3);
         else if(fabsf(speeds[i])>21)CHECK(moved<held*0.5);
+        else if(fabsf(speeds[i])==3)CHECK(moved<held*0.5);
         else CHECK(moved<=held+0.05);
         now+=200000;
     }
