@@ -19,6 +19,12 @@ until the last submission completes. test_gpu.c builds the same set.
   frame_midpoint and a motion-sized viewport for frame_motion. Both use a
   compatible render pass with initial and final COLOR_ATTACHMENT_OPTIMAL.
   The vertex stage is yours. test_fullscreen.vert is a sample.
+  Compile frame_motion.frag with `-DVKFI_MIXED_PRECISION=1` for the optional
+  mixed variant. It requires enabled Vulkan `shaderFloat16`. Sample coordinates,
+  vector search, candidate comparisons, confidence and final synthesis stay
+  FP32. Sampled colours and local matching costs use FP16. The descriptor
+  layout, UNORM images and push constants stay the same. Keep the default
+  shader for unsupported devices and benchmark each grid density separately.
 * Output images with color attachment and both transfer usages. Supply a
   framebuffer matching each output. final_layout is PRESENT_SRC_KHR,
   TRANSFER_SRC_OPTIMAL or COLOR_ATTACHMENT_OPTIMAL.

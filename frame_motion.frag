@@ -1,4 +1,12 @@
 #version 450
+#ifdef VKFI_MIXED_PRECISION
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define COST float16_t
+#define RGB f16vec3
+#else
+#define COST float
+#define RGB vec3
+#endif
 layout(push_constant) uniform Config { vec2 grid; float phase; float fast; } cfg;
 // One vector per motion tile. Search symmetrically about the
 // intermediate time, so no forward splat or hole-filling pass is needed.
@@ -6,15 +14,17 @@ layout(binding=0) uniform sampler2D previous;
 layout(binding=1) uniform sampler2D current;
 layout(location=0) out vec4 motion;
 
-float difference(vec2 p, vec2 v) {
-    vec3 delta=textureLod(previous,p-v,0).rgb-textureLod(current,p+v,0).rgb;
-    return dot(abs(delta),vec3(0.25,0.5,0.25));
+// Keep the sampling grid and all coordinates in FP32. Round only the
+// sampled colours and the local matching cost before comparing candidates.
+COST difference(vec2 p, vec2 v) {
+    RGB delta=RGB(textureLod(previous,p-v,0).rgb)-RGB(textureLod(current,p+v,0).rgb);
+    return dot(abs(delta),RGB(0.25,0.5,0.25));
 }
-float cost(vec2 p, vec2 v, vec2 px) {
+COST cost(vec2 p, vec2 v, vec2 px) {
     vec2 a=px*vec2(2.5,2.5), b=vec2(a.x,-a.y);
-    if(cfg.fast>0.5)return (difference(p,v)*2.0+difference(p-a,v)+difference(p+a,v))*0.25;
-    return (difference(p,v)*2.0+difference(p-a,v)+difference(p+a,v)
-          +difference(p-b,v)+difference(p+b,v))/6.0;
+    if(cfg.fast>0.5)return (difference(p,v)*COST(2.0)+difference(p-a,v)+difference(p+a,v))*COST(0.25);
+    return (difference(p,v)*COST(2.0)+difference(p-a,v)+difference(p+a,v)
+          +difference(p-b,v)+difference(p+b,v))/COST(6.0);
 }
 void main() {
     vec2 px=1.0/vec2(textureSize(current,0));

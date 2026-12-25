@@ -25,6 +25,7 @@ static uint8_t *pixels; /* [0] upload, [1] first image, [2] restored, [3] second
 static Target output,history[2],vectors;
 static VkfiResources resources;
 static VkfiState state;
+static bool mixed;
 
 static uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
     VkPhysicalDeviceMemoryProperties p;
@@ -241,7 +242,7 @@ static void build(const char *directory,unsigned mode) {
             .maxSets=2,.poolSizeCount=1,.pPoolSizes=&capacity};
         CHECK(vkCreateDescriptorPool(device,&di,NULL,&pool)==VK_SUCCESS);
         vertex=shader(directory,"test_fullscreen");
-        motion=shader(directory,"frame_motion");
+        motion=shader(directory,mixed?"frame_motion_mixed":"frame_motion");
         midpoint=shader(directory,"frame_midpoint");
     } else CHECK(vkResetDescriptorPool(device,pool,0)==VK_SUCCESS);
     const VkPipelineLayout layout=resources.layout;
@@ -347,8 +348,10 @@ static void check(unsigned mode) {
 }
 
 int main(int argc,char **argv) {
-    CHECK(argc==2);
-    const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
+    mixed=argc==3 && !strcmp(argv[2],"--mixed");
+    CHECK(argc==2 || mixed);
+    const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .apiVersion=mixed?VK_API_VERSION_1_2:VK_API_VERSION_1_1};
     const VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance instance;
     uint32_t count=1;
@@ -363,7 +366,19 @@ int main(int argc,char **argv) {
     const float priority=1;
     const VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex=family,.queueCount=1,.pQueuePriorities=&priority};
-    const VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};
+    VkPhysicalDeviceShaderFloat16Int8Features half_features={
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    if(mixed) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physical,&props);
+        if(props.apiVersion<VK_API_VERSION_1_2)return 77;
+        VkPhysicalDeviceFeatures2 features={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&half_features};
+        vkGetPhysicalDeviceFeatures2(physical,&features);
+        if(!half_features.shaderFloat16)return 77;
+        half_features.shaderInt8=VK_FALSE;
+    }
+    const VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,
+        .pQueueCreateInfos=&qi,.pNext=mixed?&half_features:NULL};
     if(vkCreateDevice(physical,&di,NULL,&device)!=VK_SUCCESS)return 77;
     vkGetDeviceQueue(device,family,0,&queue);
     const VkAttachmentDescription attachment={.format=format,.samples=VK_SAMPLE_COUNT_1_BIT,
