@@ -11,6 +11,8 @@ Requires Vulkan headers, CMake 3.20+, glslangValidator and spirv-val.
     cmake --build build
     ctest --test-dir build
 
-See [integration](INTEGRATION.md) for resources, timing and limitations.
+The GPU test runs on any Vulkan device and is skipped when none exists.
+
+See [integration](INTEGRATION.md) for resources, modes, phases, timing and limitations.
 
 [MIT License](LICENSE)

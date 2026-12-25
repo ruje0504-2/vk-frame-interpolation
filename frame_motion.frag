@@ -1,5 +1,6 @@
 #version 450
-// One vector per 8x8 output tile. Search symmetrically about the
+layout(push_constant) uniform Config { vec2 grid; float phase; float fast; } cfg;
+// One vector per motion tile. Search symmetrically about the
 // intermediate time, so no forward splat or hole-filling pass is needed.
 layout(binding=0) uniform sampler2D previous;
 layout(binding=1) uniform sampler2D current;
@@ -11,6 +12,7 @@ float difference(vec2 p, vec2 v) {
 }
 float cost(vec2 p, vec2 v, vec2 px) {
     vec2 a=px*vec2(2.5,2.5), b=vec2(a.x,-a.y);
+    if(cfg.fast>0.5)return (difference(p,v)*2.0+difference(p-a,v)+difference(p+a,v))*0.25;
     return (difference(p,v)*2.0+difference(p-a,v)+difference(p+a,v)
           +difference(p-b,v)+difference(p+b,v))/6.0;
 }
@@ -18,7 +20,7 @@ void main() {
     vec2 px=1.0/vec2(textureSize(current,0));
     // Keep tile centers aligned with normalized sampling of the motion field
     // when the last row or column is partial (for example, 960x540).
-    vec2 p=gl_FragCoord.xy/vec2((textureSize(current,0)+7)/8);
+    vec2 p=gl_FragCoord.xy/cfg.grid;
     vec2 best=vec2(0);
     float initial=cost(p,best,px), score=initial;
     if(initial>0.012) {

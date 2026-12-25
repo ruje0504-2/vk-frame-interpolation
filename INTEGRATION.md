@@ -2,35 +2,126 @@
 
 Include vkfi.h and zero a VkfiState per output stream. Use a single ordered
 graphics queue. Create the following resources once and keep them alive
-until the last submission completes.
+until the last submission completes. test_gpu.c builds the same set.
 
 * Two full-resolution, single-sample linear UNORM color images with sampled
-  and transfer source/destination usage. Use matching formats for history,
-  output and motion.
-* One RGBA8 UNORM motion image sized by vkfi_grid (round up each
-  dimension to the next whole tile) with color attachment
-  and sampled usage. Bind all images with linear filtering and edge clamp.
+  and transfer source/destination usage (the history). Use matching formats
+  for history, output and motion.
+* One RGBA8 UNORM motion image sized by vkfi_grid_for_mode, with color
+  attachment and sampled usage. Bind all images with linear filtering and
+  edge clamp.
 * Two immutable descriptor sets. Set i binds history[i XOR 1], history[i]
   and motion at combined image sampler bindings 0, 1 and 2 of set 0.
+* One pipeline layout with that set layout and a single fragment-stage
+  push-constant range of VKFI_PUSH_BYTES (16) bytes at offset 0.
 * Two full-screen triangle pipelines, no vertex inputs, no blending, one
   color attachment with store enabled. Use a full-output viewport for
   frame_midpoint and a motion-sized viewport for frame_motion. Both use a
   compatible render pass with initial and final COLOR_ATTACHMENT_OPTIMAL.
+  The vertex stage is yours. test_fullscreen.vert is a sample.
 * Output images with color attachment and both transfer usages. Supply a
-  framebuffer matching each output. Use PRESENT_SRC_KHR or TRANSFER_SRC_OPTIMAL
-  for final_layout.
+  framebuffer matching each output. final_layout is PRESENT_SRC_KHR,
+  TRANSFER_SRC_OPTIMAL or COLOR_ATTACHMENT_OPTIMAL.
 
-Call vkfi_capture after rendering the real frame in final_layout. Pass a
-monotonic microsecond timestamp and increment epoch on a discontinuity.
-If it returns false, present the original. If true, present the midpoint,
-acquire a released image, record vkfi_restore into it, then present the real
-frame. Finish both steps before recording the next pair. Use the final
-submission fence for recycling command storage. Call vkfi_reset on cuts.
+Fill VkfiResources with these handles, the output extent and the motion
+grid. All of it is borrowed and never modified by the recorder.
+
+## Modes
+
+vkfi_grid_for_mode(size, mode) sets the motion density. The interpolation
+pass always runs at full output resolution.
+
+| mode | tile | grid at 1280x720 | performance flag | match cost |
+|------|------|------------------|------------------|------------|
+| 0 | 8 px | 160x90 | false | 5 taps per candidate |
+| 1 | about 10.7 px | 120x68 | false | 5 taps per candidate |
+| 2 | 16 px | 80x45 | true | 3 taps per candidate |
+
+Each grid dimension is rounded up, so a partial last row or column still
+gets a tile. vkfi_grid is mode 0. Set VkfiResources.performance for mode 2.
+A mode change needs a new motion image, framebuffer and estimate pipeline.
+
+## Push constants
+
+vkfi_draw pushes one block for both shaders. Nothing else is pushed.
+
+| offset | type | content |
+|--------|------|---------|
+| 0 | vec2 | motion grid width and height in tiles |
+| 8 | float | phase of the image being built, 0 for the motion pass |
+| 12 | float | 1.0 selects the 3-tap match cost, otherwise 0.0 |
+
+## Per frame
+
+1. Render the real frame into an output image and leave it in final_layout.
+   Composite overlays that must stay sharp (HUD, text) afterwards.
+2. Call vkfi_capture_rate(state, resources, cmd, output, framebuffer, epoch,
+   now_us, cap, hz) outside a render pass. It copies the frame into the
+   older history image and returns how many intermediate images this
+   interval gets.
+3. On 0 the output still holds the real frame. Present it.
+4. On 1 the output now holds the image for phase 1/2. Present it, acquire
+   a released image, record vkfi_restore into it and present that. The
+   restore is a byte copy of the saved real frame.
+5. On 2 the output holds phase 1/3. Present it, acquire, record
+   vkfi_second (phase 2/3, same motion field) and present, acquire again,
+   record vkfi_restore and present.
+
+Every image is presented once, in time order, and the real frame is always
+the last one of its interval. Draw overlays again on each acquired image
+after vkfi_second or vkfi_restore. Finish all steps of an interval before
+recording the next capture. Only the last submission of an interval should
+carry the fence that recycles command storage. vkfi_capture is the fixed
+2x shorthand for cap 0 and hz 0.
+
+## Phases
+
+The motion pass searches each tile symmetrically about the halfway time
+and stores a half displacement v and a confidence. For phase f the
+interpolation pass reads the older frame at p - 2fv and the newer at
+p + 2(1-f)v and mixes them by f. Pixels that did not change stay byte
+exact. Where the two reads disagree, the tile has no confident vector or
+a read leaves the picture, it shows a real frame instead of a blend: the
+newer one for f of 1/2 or more, the older one below. With two images per
+interval such regions therefore still step at an even pace.
+
+## Timing
+
+Pass a monotonic microsecond timestamp taken once per real frame, and an
+epoch that you increment on any discontinuity (mode switch, menu, loading).
+A changed epoch, a non-increasing time, a gap above 100 ms or vkfi_reset
+(camera cut) gives 0 for that frame, without later catch-up.
+
+cap is the real frame limit (0 for none) and hz the wanted presentation
+rate, both per second. While the measured period stays within 10% of the
+cap the count is the exact ratio, for example 30 to 60 gives 1 and 20 to
+60 gives 2 on every frame. Otherwise a running average of the period sets
+a fractional credit, so 24 real frames under a 30 cap still fill 60 with a
+mix of 1 and 2. Never more than 2. hz 0 always gives 1.
+
+Only ask for a rate that is a whole multiple the display can show, and
+present each image in its own refresh. A FIFO queue does this by itself.
+Elsewhere sleep for vkfi_present_delay(last_present_us, now_us, hz) before
+every present of the stream, including the first image after the previous
+real frame. When the real rate already fills the display, bypass the
+module and present normally.
+
+## Limits
 
 The search covers up to 30 pixels of endpoint displacement per axis.
-Fast motion, occlusion, changing overlays and repetitive patterns can
-produce errors. Frame generation adds presentation latency. It does not
-increase simulation frequency or change the display refresh rate.
+Faster motion, changing overlays and repetitive patterns are shown from a
+real frame instead. Just ahead of a moving object the background it is
+about to cover can show the object early. Frame generation adds
+presentation latency. It does not increase simulation frequency or change
+the display refresh rate.
+
+## Tests
+
+test-history checks grids, pairing, cadence and present spacing on the
+CPU. test-gpu needs a Vulkan loader and any device, a software rasterizer
+included, and is reported as skipped without one. It renders panning,
+out-of-range, occlusion, overlay, still and cut scenes in all three modes
+and compares every image with the known intermediate picture.
 
 ## Backends and license
 
