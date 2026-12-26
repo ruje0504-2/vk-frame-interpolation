@@ -1,6 +1,6 @@
-/* Optional GPU regression. Builds the documented resources on any Vulkan
- * device (a software rasterizer is enough), feeds synthetic frames with a
- * known intermediate image and checks what the two shaders reconstruct.
+/* Optional GPU regression. Builds the resources with vkfi_create on any
+ * Vulkan device (a software rasterizer is enough), feeds synthetic frames
+ * with a known intermediate image and checks what the shaders reconstruct.
  * Exit code 77 tells CTest that no usable device exists. */
 #include "vkfi.h"
 #include <math.h>
@@ -14,16 +14,15 @@ enum { W=640, H=360, BYTES=W*H*4 };
 static const VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
 static const VkImageLayout final=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
-typedef struct Target { VkImage image; VkDeviceMemory memory; VkImageView view; VkFramebuffer framebuffer; } Target;
 static VkPhysicalDevice physical;
 static VkDevice device;
 static VkQueue queue;
 static VkCommandBuffer cmd;
-static VkRenderPass pass;
 static VkBuffer buffer;
 static uint8_t *pixels; /* [0] upload, [1] first image, [2] restored, [3] second image */
-static Target output,history[2],vectors;
+static struct { VkImage image; VkDeviceMemory memory; VkImageView view; VkFramebuffer framebuffer; } output;
 static VkfiResources resources;
+static VkfiShaders shaders;
 static VkfiState state;
 static bool mixed;
 
@@ -35,38 +34,12 @@ static uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
     CHECK(!"memory type");
     return 0;
 }
-static Target target(VkExtent2D size,VkImageUsageFlags usage) {
-    Target t;
-    const VkImageCreateInfo image={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
-        .format=format,.extent={size.width,size.height,1},.mipLevels=1,.arrayLayers=1,
-        .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,.usage=usage};
-    CHECK(vkCreateImage(device,&image,NULL,&t.image)==VK_SUCCESS);
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(device,t.image,&req);
-    const VkMemoryAllocateInfo alloc={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize=req.size,.memoryTypeIndex=memory_type(req.memoryTypeBits,0)};
-    CHECK(vkAllocateMemory(device,&alloc,NULL,&t.memory)==VK_SUCCESS);
-    CHECK(vkBindImageMemory(device,t.image,t.memory,0)==VK_SUCCESS);
-    const VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=t.image,
-        .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-    CHECK(vkCreateImageView(device,&view,NULL,&t.view)==VK_SUCCESS);
-    const VkFramebufferCreateInfo fb={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=pass,
-        .attachmentCount=1,.pAttachments=&t.view,.width=size.width,.height=size.height,.layers=1};
-    CHECK(vkCreateFramebuffer(device,&fb,NULL,&t.framebuffer)==VK_SUCCESS);
-    return t;
-}
-static void release(Target *t) {
-    vkDestroyFramebuffer(device,t->framebuffer,NULL);
-    vkDestroyImageView(device,t->view,NULL);
-    vkDestroyImage(device,t->image,NULL);
-    vkFreeMemory(device,t->memory,NULL);
-}
 static VkShaderModule shader(const char *directory,const char *name) {
     char path[1024];
-    CHECK(snprintf(path,sizeof(path),"%s/%s.spv",directory,name)<(int)sizeof(path));
+    CHECK(snprintf(path,sizeof(path),"%s/%s%s.spv",directory,name,mixed && strncmp(name,"test",4)?"_mixed":"")<(int)sizeof(path));
     FILE *f=fopen(path,"rb");
     CHECK(f);
-    static uint32_t words[16384];
+    static uint32_t words[65536];
     const size_t n=fread(words,1,sizeof(words),f);
     fclose(f);
     CHECK(n && n<sizeof(words) && n%4==0);
@@ -75,34 +48,8 @@ static VkShaderModule shader(const char *directory,const char *name) {
     CHECK(vkCreateShaderModule(device,&info,NULL,&module)==VK_SUCCESS);
     return module;
 }
-static VkPipeline pipeline(VkShaderModule vertex,VkShaderModule fragment,VkExtent2D size) {
-    const VkPipelineShaderStageCreateInfo stages[2]={
-        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_VERTEX_BIT,.module=vertex,.pName="main"},
-        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_FRAGMENT_BIT,.module=fragment,.pName="main"}};
-    const VkPipelineVertexInputStateCreateInfo input={.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    const VkPipelineInputAssemblyStateCreateInfo assembly={.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-    const VkViewport viewport={0,0,(float)size.width,(float)size.height,0,1};
-    const VkRect2D scissor={{0,0},size};
-    const VkPipelineViewportStateCreateInfo view={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-        .viewportCount=1,.pViewports=&viewport,.scissorCount=1,.pScissors=&scissor};
-    const VkPipelineRasterizationStateCreateInfo raster={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .polygonMode=VK_POLYGON_MODE_FILL,.cullMode=VK_CULL_MODE_NONE,.lineWidth=1};
-    const VkPipelineMultisampleStateCreateInfo samples={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
-    const VkPipelineColorBlendAttachmentState attachment={.colorWriteMask=0xf};
-    const VkPipelineColorBlendStateCreateInfo blend={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount=1,.pAttachments=&attachment};
-    const VkGraphicsPipelineCreateInfo info={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.stageCount=2,
-        .pStages=stages,.pVertexInputState=&input,.pInputAssemblyState=&assembly,.pViewportState=&view,
-        .pRasterizationState=&raster,.pMultisampleState=&samples,.pColorBlendState=&blend,
-        .layout=resources.layout,.renderPass=pass};
-    VkPipeline p;
-    CHECK(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,NULL,&p)==VK_SUCCESS);
-    return p;
-}
 
-/* Scene callbacks return 0..1 per channel at a continuous time. */
+/* ---- Scenes: callbacks return 0..1 per channel at a continuous time ---- */
 typedef void Scene(float x,float y,float t,float rgb[3]);
 /* Deterministic multi-octave value noise: broadband detail without a
  * dominant period, so a match is unique like in rendered scenes. */
@@ -123,11 +70,35 @@ static float octave(float x,float y,float cell,unsigned seed) {
 static float texture(float x,float y,unsigned seed) {
     return 0.1f+0.8f*(octave(x,y,64,seed)*8+octave(x,y,32,seed+1)*4+octave(x,y,16,seed+2)*2+octave(x,y,8,seed+3))/15.f;
 }
+typedef float Pattern(float x,float y,unsigned channel);
+/* Smooth, mostly low-frequency noise. */
+static float smooth(float x,float y,unsigned c) { return texture(x,y,1+c); }
+/* Sharp, high-frequency detail: a facade of 16x12 cells whose windows have
+ * hard edges, a one-pixel mullion, their own colour and a reflection, on a
+ * wall of unfiltered 3x2 pixel blocks with broadband 4 pixel noise on top.
+ * (A thin line crossing a perfectly flat area would leave pixels identical
+ * in both real frames, which pass through unchanged by design.) */
+static float sharp(float x,float y,unsigned c) {
+    const int cx=(int)floorf(x/16.f),cy=(int)floorf(y/12.f);
+    const float fx=x-16.f*(float)cx,fy=y-12.f*(float)cy;
+    if(fx>=3 && fx<13 && fy>=2 && fy<9)
+        return fx>=7 && fx<8 ? 0.08f : 0.15f+0.6f*lattice(cx,cy,40+c)+0.2f*octave(x,y,3,45+c);
+    return 0.3f+0.35f*lattice((int)floorf(x/3.f),(int)floorf(y/2.f),50+c)+0.25f*octave(x,y,4,60+c);
+}
+/* A dark scene: the sharp facade and smooth shading squeezed into about
+ * 4 to 40 of 255, as in a night level. */
+static float dark(float x,float y,unsigned c) {
+    return 0.015f+0.09f*sharp(x,y,c)+0.06f*(texture(x,y,21+c)-0.1f);
+}
+/* Haze: low-contrast mid grey of about 105 to 140 of 255 with fine detail. */
+static float haze(float x,float y,unsigned c) {
+    return 0.41f+0.08f*(texture(x,y,31+c)-0.1f)+0.06f*sharp(x*0.7f,y*0.7f,c+1);
+}
+static Pattern *pattern=smooth;
 static float pan_speed,pan_vertical;
 static void pan(float x,float y,float t,float rgb[3]) {
-    const float u=x-pan_speed*t;
-    y-=pan_vertical*t;
-    rgb[0]=texture(u,y,1);rgb[1]=texture(u,y,2);rgb[2]=texture(u,y,3);
+    const float u=x-pan_speed*t,v=y-pan_vertical*t;
+    for(unsigned c=0;c<3;c++)rgb[c]=pattern(u,v,c);
 }
 /* A bright card crossing a static, detailed background, with a fixed overlay. */
 static void card(float x,float y,float t,float rgb[3]) {
@@ -138,6 +109,16 @@ static void card(float x,float y,float t,float rgb[3]) {
         return;
     }
     rgb[0]=texture(x,y,4);rgb[1]=texture(x,y,5);rgb[2]=texture(x,y,6);
+}
+/* The same over a panning, high-frequency background: the camera follows a
+ * slower textured sprite, so both layers move and the sprite occludes. */
+static void chase(float x,float y,float t,float rgb[3]) {
+    const float left=220.f+10.f*t;
+    if(x>=left && x<left+120.f && y>=100 && y<250) {
+        rgb[0]=0.85f;rgb[1]=texture(x-left,y,8);rgb[2]=sharp(x-left,y,2)*0.5f;
+        return;
+    }
+    for(unsigned c=0;c<3;c++)rgb[c]=sharp(x+40.f*t,y,c);
 }
 /* The chart a host renderer's own fixture uses: a wrapping red ramp, a row
  * ramp and 8 pixel stripes, moving 16 pixels per interval. */
@@ -154,6 +135,10 @@ static void drift(float x,float y,float t,float rgb[3]) {
     for(unsigned c=0;c<3;c++)
         rgb[c]=(float)((int)(texture(x,y,11+c)*250.f)+(t>0.5f?drift_steps:0))/255.f;
 }
+/* Two unrelated pictures without an epoch change (an unannounced cut). */
+static void cut(float x,float y,float t,float rgb[3]) {
+    for(unsigned c=0;c<3;c++)rgb[c]=t<0.5f?texture(x,y,70+c):sharp(x*1.3f+7.f,y*0.9f,c+3);
+}
 static void draw(uint8_t *out,Scene *scene,float t) {
     for(unsigned y=0;y<H;y++)for(unsigned x=0;x<W;x++) {
         float rgb[3];
@@ -165,6 +150,8 @@ static void draw(uint8_t *out,Scene *scene,float t) {
         out[4*(y*W+x)+3]=255;
     }
 }
+
+/* ---- Recording ---- */
 static void edge(VkImageLayout from,VkImageLayout to) {
     const VkImageMemoryBarrier b=vkfi_edge(output.image,from,to,VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT);
@@ -202,10 +189,13 @@ static unsigned frame(Scene *scene,float t,uint32_t epoch,uint64_t time_us,uint3
     CHECK(!memcmp(pixels,pixels+2*BYTES,BYTES));
     return images;
 }
+
+/* ---- Measurements ---- */
 typedef struct Area { unsigned x0,y0,x1,y1; } Area;
+static const Area inner={48,48,W-48,H-48};
+static uint8_t truth[BYTES];
 /* Mean and worst absolute 8-bit error against the scene at time t. */
 static double compare(unsigned slot,Scene *scene,float t,Area a,unsigned *worst) {
-    static uint8_t truth[BYTES];
     draw(truth,scene,t);
     double sum=0;
     unsigned peak=0,n=0;
@@ -217,184 +207,393 @@ static double compare(unsigned slot,Scene *scene,float t,Area a,unsigned *worst)
     if(worst)*worst=peak;
     return sum/n;
 }
+/* Share of moving pixels (truth at least 6 steps from the newer real frame
+ * in some channel) that the image shows as that real frame anyway (within
+ * two steps in every channel). Pixels whose two real frames agree within two
+ * steps pass through by design and are not counted. Uses the truth of the
+ * last compare call and the older frame drawn by the caller. */
+static uint8_t older[BYTES];
+static double stuck(unsigned slot,Area a) {
+    unsigned moving=0,held=0;
+    for(unsigned y=a.y0;y<a.y1;y++)for(unsigned x=a.x0;x<a.x1;x++) {
+        const uint8_t *now=pixels+4*(y*W+x),*out=pixels+(size_t)slot*BYTES+4*(y*W+x),*ref=truth+4*(y*W+x);
+        const uint8_t *old=older+4*(y*W+x);
+        bool far=false,same=true,changed=false;
+        for(unsigned c=0;c<3;c++) {
+            far=far || abs(ref[c]-now[c])>=6;
+            same=same && abs(out[c]-now[c])<=2;
+            changed=changed || abs(old[c]-now[c])>2;
+        }
+        far=far && changed;
+        moving+=far?1u:0u;
+        held+=far && same?1u:0u;
+    }
+    return moving?100.0*held/moving:0;
+}
+static double held(Scene *scene,float t,Area a) { return compare(2,scene,t,a,NULL); }
+/* Error of an oracle: the two-sided bilinear warp with the exact vector of
+ * a pan, the best any warping interpolator can do on point-sampled detail. */
+static uint8_t endpoints[2][BYTES];
+static float bilinear(const uint8_t *image,float x,float y,unsigned c) {
+    x-=0.5f;y-=0.5f;
+    x=x<0?0:x>W-1?W-1:x;y=y<0?0:y>H-1?H-1:y;
+    const unsigned x0=(unsigned)x,y0=(unsigned)y,x1=x0+1<W?x0+1:x0,y1=y0+1<H?y0+1:y0;
+    const float tx=x-(float)x0,ty=y-(float)y0;
+    const float a=image[4*(y0*W+x0)+c],b=image[4*(y0*W+x1)+c],d=image[4*(y1*W+x0)+c],e=image[4*(y1*W+x1)+c];
+    return (a+(b-a)*tx)*(1-ty)+(d+(e-d)*tx)*ty;
+}
+static double oracle(Scene *scene,float dx,float dy,float f,Area a) {
+    draw(endpoints[0],scene,0);
+    draw(endpoints[1],scene,1);
+    draw(truth,scene,f);
+    double sum=0;
+    unsigned n=0;
+    for(unsigned y=a.y0;y<a.y1;y++)for(unsigned x=a.x0;x<a.x1;x++)for(unsigned c=0;c<3;c++,n++) {
+        const float px=(float)x+0.5f,py=(float)y+0.5f;
+        const float v=(1-f)*bilinear(endpoints[0],px-f*dx,py-f*dy,c)+f*bilinear(endpoints[1],px+(1-f)*dx,py+(1-f)*dy,c);
+        sum+=fabsf(floorf(v+0.5f)-truth[4*(y*W+x)+c]);
+    }
+    return sum/n;
+}
 
-static void build(const char *directory,unsigned mode) {
-    const VkExtent2D size={W,H},grid=vkfi_grid_for_mode(size,mode);
-    const VkImageUsageFlags colour=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
-    const VkImageUsageFlags copies=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    output=target(size,colour|copies);
-    history[0]=target(size,colour|copies);
-    history[1]=target(size,colour|copies);
-    vectors=target(grid,colour);
-    const VkSamplerCreateInfo si={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=VK_FILTER_LINEAR,
-        .minFilter=VK_FILTER_LINEAR,.addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-    static VkSampler sampler;
-    static VkDescriptorSetLayout bindings;
-    static VkDescriptorPool pool;
-    static VkShaderModule vertex,motion,midpoint;
-    if(!sampler) {
-        CHECK(vkCreateSampler(device,&si,NULL,&sampler)==VK_SUCCESS);
-        VkDescriptorSetLayoutBinding slots[3];
-        for(unsigned i=0;i<3;i++)slots[i]=(VkDescriptorSetLayoutBinding){i,
-            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,NULL};
-        const VkDescriptorSetLayoutCreateInfo li={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount=3,.pBindings=slots};
-        CHECK(vkCreateDescriptorSetLayout(device,&li,NULL,&bindings)==VK_SUCCESS);
-        const VkPushConstantRange push={VK_SHADER_STAGE_FRAGMENT_BIT,0,VKFI_PUSH_BYTES};
-        const VkPipelineLayoutCreateInfo pi={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount=1,.pSetLayouts=&bindings,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
-        CHECK(vkCreatePipelineLayout(device,&pi,NULL,&resources.layout)==VK_SUCCESS);
-        const VkDescriptorPoolSize capacity={VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,6};
-        const VkDescriptorPoolCreateInfo di={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets=2,.poolSizeCount=1,.pPoolSizes=&capacity};
-        CHECK(vkCreateDescriptorPool(device,&di,NULL,&pool)==VK_SUCCESS);
-        vertex=shader(directory,"test_fullscreen");
-        motion=shader(directory,mixed?"frame_motion_mixed":"frame_motion");
-        midpoint=shader(directory,mixed?"frame_midpoint_mixed":"frame_midpoint");
-    } else CHECK(vkResetDescriptorPool(device,pool,0)==VK_SUCCESS);
-    const VkPipelineLayout layout=resources.layout;
-    resources=(VkfiResources){.extent=size,.grid=grid,.performance=mode==2,
-        .history={history[0].image,history[1].image},.vectors=vectors.image,
-        .vector_target=vectors.framebuffer,.layout=layout,.pass=pass,.final_layout=final};
-    resources.estimate=pipeline(vertex,motion,grid);
-    resources.interpolate=pipeline(vertex,midpoint,size);
-    for(unsigned i=0;i<2;i++) {
-        const VkDescriptorSetAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool=pool,.descriptorSetCount=1,.pSetLayouts=&bindings};
-        CHECK(vkAllocateDescriptorSets(device,&ai,resources.sets+i)==VK_SUCCESS);
-        const VkImageView views[3]={history[i^1].view,history[i].view,vectors.view};
-        for(unsigned j=0;j<3;j++) {
-            const VkDescriptorImageInfo image={sampler,views[j],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            const VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=resources.sets[i],
-                .dstBinding=j,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&image};
-            vkUpdateDescriptorSets(device,1,&write,0,NULL);
+typedef struct Totals { double moved,unwarped,stuck; unsigned scenes; } Totals;
+static Totals totals[3];
+static uint64_t now_us=1000;
+static uint32_t epoch=1;
+
+/* Diagnostics, off unless VKFI_TEST_DEBUG is set: an error map per 8x12 block
+ * and a field read back after each pair. VKFI_TEST_DEBUG selects the field
+ * (motion, fine, coarse or coarsest). VKFI_TEST_DENSE=x,y prints a window of
+ * tiles in full (VKFI_TEST_LAYERS=1 shows both layers), VKFI_TEST_PIXELS=x,y
+ * classifies a 64x24 pixel window. */
+static void debug(unsigned slot) {
+    if(!getenv("VKFI_TEST_DEBUG"))return;
+    for(unsigned by=0;by<H;by+=12) {
+        for(unsigned bx=0;bx<W;bx+=8) {
+            double e=0;
+            for(unsigned y=by;y<by+12 && y<H;y++)for(unsigned x=bx;x<bx+8;x++)for(unsigned c=0;c<3;c++)
+                e+=abs(pixels[(size_t)slot*BYTES+4*(y*W+x)+c]-truth[4*(y*W+x)+c]);
+            e/=8*12*3;
+            putchar(e<1?'.':e<3?':':e<8?'o':e<20?'O':'#');
+        }
+        putchar('\n');
+    }
+    if(getenv("VKFI_TEST_PIXELS")) {
+        /* Per pixel in a 64x24 window: '.' matches the truth, 'n' shows the
+         * newer frame, 'o' within 24 steps, 'x' further off. */
+        unsigned x0=200,y0=150;
+        sscanf(getenv("VKFI_TEST_PIXELS"),"%u,%u",&x0,&y0);
+        for(unsigned y=y0;y<y0+24;y++) {
+            for(unsigned x=x0;x<x0+64;x++) {
+                const uint8_t *o=pixels+(size_t)slot*BYTES+4*(y*W+x),*ref=truth+4*(y*W+x),*now=pixels+4*(y*W+x);
+                int e=0,n=0;
+                for(unsigned c=0;c<3;c++) { e=e>abs(o[c]-ref[c])?e:abs(o[c]-ref[c]); n=n>abs(o[c]-now[c])?n:abs(o[c]-now[c]); }
+                putchar(e<=4?'.':n<=2?'n':e<=24?'o':'x');
+            }
+            putchar('\n');
         }
     }
-    state=(VkfiState){0};
+    /* Motion field of the current slot, read back as half floats. */
+    const char *which=getenv("VKFI_TEST_DEBUG");
+    const bool coarse=!strcmp(which,"coarse"),fine=!strcmp(which,"fine"),coarsest=!strcmp(which,"coarsest");
+    const VkExtent2D g=coarsest?vkfi_level(resources.extent,4):coarse?vkfi_level(resources.extent,3):resources.grid;
+    const VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
+    VkImage image=coarsest?resources.coarsest:coarse?resources.coarse:fine?resources.fine:resources.motion[state.current];
+    VkImageMemoryBarrier b=vkfi_edge(image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,0,VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&b);
+    const VkBufferImageCopy area={.bufferOffset=3*BYTES,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={g.width,g.height,1}};
+    vkCmdCopyImageToBuffer(cmd,image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&area);
+    b=vkfi_edge(image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,0,VK_ACCESS_SHADER_READ_BIT);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&b);
+    CHECK(vkEndCommandBuffer(cmd)==VK_SUCCESS);
+    const VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
+    CHECK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue)==VK_SUCCESS);
+    const uint16_t *h=(const uint16_t *)(pixels+3*BYTES);
+    const bool dense=getenv("VKFI_TEST_DENSE")!=NULL;
+    unsigned tx=0,ty=4;
+    if(dense)sscanf(getenv("VKFI_TEST_DENSE"),"%u,%u",&tx,&ty);
+    for(unsigned y=0;y<g.height;y+=dense?1:g.height/12+1) {
+        if(dense && !coarsest && (y<ty || y>ty+12))continue;
+        for(unsigned x=0;x<g.width;x+=dense?1:g.width/10+1) {
+            if(dense && !coarsest && (x<tx || x>tx+13))continue;
+            float v[4];
+            for(unsigned c=0;c<4;c++) {
+                const uint16_t u=h[4*(y*g.width+x)+c];
+                const int e=(u>>10)&31,m=u&1023;
+                v[c]=(u>>15?-1.f:1.f)*(e?ldexpf(1.f+(float)m/1024.f,e-15):ldexpf((float)m/1024.f,-14));
+            }
+            if(dense)printf(getenv("VKFI_TEST_LAYERS")?"%4.0f,%3.0f|%4.0f,%3.0f ":"%5.1f,%5.1f:%3.2f ",v[0],v[1],v[2],v[3]);
+            else printf("%6.1f,%6.1f|%6.1f,%6.1f ",v[0],v[1],v[2],v[3]);
+        }
+        putchar('\n');
+    }
 }
-static void teardown(void) {
-    vkDestroyPipeline(device,resources.estimate,NULL);
-    vkDestroyPipeline(device,resources.interpolate,NULL);
-    release(&output);release(&history[0]);release(&history[1]);release(&vectors);
+/* One pair of real frames 1/30 s apart and the midpoint between them. */
+static double pair(Scene *scene,unsigned mode,const char *name,double *unwarped,double *share) {
+    CHECK(frame(scene,0,epoch,now_us,30,60)==0);
+    CHECK(frame(scene,1,epoch,now_us+33333,30,60)==1);
+    unsigned worst;
+    draw(older,scene,0);
+    const double moved=compare(1,scene,0.5f,inner,&worst);
+    const double s=stuck(1,inner);
+    debug(1);
+    const double h=held(scene,0.5f,inner);
+    printf("mode %u %-26s mean error %5.2f (unwarped %5.2f, %4.1f%%), worst %3u, stuck at newer frame %5.2f%%\n",
+           mode,name,moved,h,100.0*moved/h,worst,s);
+    totals[mode].moved+=moved;totals[mode].unwarped+=h;totals[mode].stuck+=s;totals[mode].scenes++;
+    if(unwarped)*unwarped=h;
+    if(share)*share=s;
+    now_us+=200000;epoch++;
+    return moved;
+}
+static double pan_pair(Pattern *p,float dx,float dy,unsigned mode,double *unwarped,double *share,double *ideal) {
+    char name[64];
+    pattern=p;pan_speed=dx;pan_vertical=dy;
+    snprintf(name,sizeof(name),"%s pan %+.0f,%+.0f px:",p==smooth?"smooth":p==sharp?"sharp":p==dark?"dark":"haze",dx,dy);
+    const double moved=pair(pan,mode,name,unwarped,share);
+    if(ideal) {
+        *ideal=oracle(pan,dx,dy,0.5f,inner);
+        printf("mode %u %-26s exact-vector bilinear warp %5.2f\n",mode,"",*ideal);
+    }
+    return moved;
 }
 
 static void check(unsigned mode) {
-    const Area inner={48,48,W-48,H-48};
-    uint64_t now=1000;
-    uint32_t epoch=mode*16+1;
-    unsigned worst=0;
-    /* Slow pans must advance at the midpoint even for weak motion matches. */
+    double h,s;
+    /* Slow and medium pans of smooth detail. */
     static const float speeds[]={16,15,9,-21,29,3,1};
-    for(unsigned i=0;i<sizeof(speeds)/sizeof(*speeds);i++,epoch++) {
-        pan_speed=speeds[i];
-        CHECK(frame(pan,0,epoch,now,30,60)==0);
-        CHECK(frame(pan,1,epoch,now+33333,30,60)==1);
-        const double moved=compare(1,pan,0.5f,inner,&worst);
-        const double held=compare(2,pan,0.5f,inner,NULL); /* showing the new frame early */
-        printf("mode %u pan %+5.1f px: mean error %.2f (unwarped %.2f), worst %u\n",mode,speeds[i],moved,held,worst);
-        if(fabsf(speeds[i])>=9 && fabsf(speeds[i])<=21)CHECK(moved<1.5 && moved<held*0.3);
-        else if(fabsf(speeds[i])>21)CHECK(moved<held*0.5);
-        else if(fabsf(speeds[i])==3)CHECK(moved<held*0.5);
-        else CHECK(moved<=held+0.05);
-        now+=200000;
+    for(unsigned i=0;i<sizeof(speeds)/sizeof(*speeds);i++) {
+        const double moved=pan_pair(smooth,speeds[i],0,mode,&h,&s,NULL);
+        const float v=fabsf(speeds[i]);
+        if(v>=9)CHECK(moved<1.5 && moved<h*0.15 && s<1.0);
+        else if(v==3)CHECK(moved<h*0.5);
+        else CHECK(moved<=h+0.05);
     }
-    /* The coarse search must still reach all four diagonal quadrants. */
-    static const float diagonal[]={8,16,24,-16};
-    for(unsigned i=0;i<4;i++,epoch++) {
-        pan_speed=i==2?-diagonal[i]:diagonal[i];
-        pan_vertical=i==1?-diagonal[i]:diagonal[i];
-        CHECK(frame(pan,0,epoch,now,30,60)==0);
-        CHECK(frame(pan,1,epoch,now+33333,30,60)==1);
-        const double moved=compare(1,pan,0.5f,inner,NULL);
-        const double held=compare(2,pan,0.5f,inner,NULL);
-        printf("mode %u diagonal %.0f,%.0f: mean error %.2f (unwarped %.2f)\n",
-               mode,pan_speed,pan_vertical,moved,held);
-        CHECK(moved<held*(fabsf(pan_speed)>20?0.35:0.20));
-        now+=200000;
+    /* Large pans and diagonals, far beyond the former 30 pixel cap. */
+    static const float large[][2]={{48,0},{80,0},{120,0},{-150,0},{8,8},{16,-16},{-24,24},{64,48},{80,-60},{-110,40}};
+    for(unsigned i=0;i<sizeof(large)/sizeof(*large);i++) {
+        const double moved=pan_pair(smooth,large[i][0],large[i][1],mode,&h,&s,NULL);
+        CHECK(moved<h*0.15 && moved<2.5 && s<1.5);
     }
-    pan_vertical=0;
+    /* Sharp, high-frequency detail at small, medium and large pans. */
+    static const float detail[][2]={{6,0},{-13,0},{26,0},{55,-20},{90,0},{-130,30}};
+    for(unsigned i=0;i<sizeof(detail)/sizeof(*detail);i++) {
+        double ideal;
+        const double moved=pan_pair(sharp,detail[i][0],detail[i][1],mode,&h,&s,&ideal);
+        CHECK(moved<ideal*1.25+0.5 && moved<h*0.3 && s<2.0);
+    }
+    /* Dark and hazy low-contrast scenes must be tracked, not held. */
+    static const float faint[][2]={{20,0},{-60,0},{110,-30}};
+    for(unsigned i=0;i<sizeof(faint)/sizeof(*faint);i++) {
+        double ideal;
+        const double moved=pan_pair(dark,faint[i][0],faint[i][1],mode,&h,&s,&ideal);
+        CHECK(moved<ideal*1.25+0.6 && moved<h*0.3 && s<2.0);
+    }
+    {
+        double ideal;
+        const double moved=pan_pair(haze,35,10,mode,&h,&s,&ideal);
+        CHECK(moved<ideal*1.25+0.6 && moved<h*0.3 && s<2.0);
+    }
+    pattern=smooth;pan_vertical=0;
+
+    /* A sustained fast pan over three real frames also starts the later
+     * pairs from the previous vectors. */
+    pan_speed=140;
+    CHECK(frame(pan,0,epoch,now_us,30,60)==0);
+    for(unsigned k=1;k<=3;k++) {
+        CHECK(frame(pan,(float)k,epoch,now_us+33333ull*k,30,60)==1);
+        const double moved=compare(1,pan,(float)k-0.5f,inner,NULL),before=held(pan,(float)k-0.5f,inner);
+        printf("mode %u sustained 140 px pan, pair %u: mean error %.2f (unwarped %.2f)\n",mode,k,moved,before);
+        CHECK(moved<before*0.15);
+    }
+    now_us+=400000;epoch++;
+
     /* One or two 8-bit steps in either direction count as unchanged in both
      * precisions, so the real picture passes through byte for byte. Three
-     * steps always blend. */
+     * steps always blend instead. */
     static const int drifts[]={1,2,-2,3,-3};
     for(unsigned i=0;i<sizeof(drifts)/sizeof(*drifts);i++,epoch++) {
         drift_steps=drifts[i];
-        CHECK(frame(drift,0,epoch,now,30,60)==0);
-        CHECK(frame(drift,1,epoch,now+33333,30,60)==1);
+        CHECK(frame(drift,0,epoch,now_us,30,60)==0);
+        CHECK(frame(drift,1,epoch,now_us+33333,30,60)==1);
         unsigned kept=0;
         for(unsigned at=0;at<W*H;at++)kept+=!memcmp(pixels+4*at,pixels+BYTES+4*at,4);
         printf("mode %u drift of %+d steps: %u of %u pixels pass through\n",mode,drift_steps,kept,(unsigned)(W*H));
-        CHECK(abs(drift_steps)<3?kept==W*H:!kept);
-        now+=200000;
+        if(getenv("VKFI_TEST_DEBUG") && abs(drift_steps)>=3)
+            for(unsigned at=0,shown=0;at<W*H && shown<20;at++)
+                if(!memcmp(pixels+4*at,pixels+BYTES+4*at,4)) {
+                    printf("  kept at %u,%u: now %u,%u,%u older",at%W,at/W,pixels[4*at],pixels[4*at+1],pixels[4*at+2]);
+                    draw(older,drift,0);
+                    printf(" %u,%u,%u\n",older[4*at],older[4*at+1],older[4*at+2]);
+                    shown++;
+                }
+        if(getenv("VKFI_TEST_DEBUG") && abs(drift_steps)>=3)debug(1);
+        /* A small vector may land on an equal value by coincidence. */
+        CHECK(abs(drift_steps)<3?kept==W*H:kept<=W*H/10000);
+        now_us+=200000;
     }
-    /* Three images per interval land on thirds, in order. */
-    pan_speed=18;
-    CHECK(frame(pan,0,epoch,now,20,60)==0);
-    CHECK(frame(pan,1,epoch,now+50000,20,60)==2);
-    const double third=compare(1,pan,1.f/3.f,inner,NULL),two=compare(3,pan,2.f/3.f,inner,NULL);
-    printf("mode %u thirds: mean error %.2f and %.2f\n",mode,third,two);
-    CHECK(third<1.0 && two<1.0);
-    CHECK(compare(1,pan,2.f/3.f,inner,NULL)>third*2 && compare(3,pan,1.f/3.f,inner,NULL)>two*2);
-    now+=200000;epoch++;
-    /* Beyond the search range nothing is warped. Each of the two images
-     * then holds its nearer real frame, so the picture steps at an even pace. */
-    pan_speed=90;
-    CHECK(frame(pan,0,epoch,now,20,60)==0);
-    CHECK(frame(pan,1,epoch,now+50000,20,60)==2);
-    const double early=compare(1,pan,0,inner,NULL),late=compare(3,pan,1,inner,NULL);
-    printf("mode %u out of range: first image %.2f from the old frame (%.2f from the new), second %.2f from the new\n",
-        mode,early,compare(1,pan,1,inner,NULL),late);
-    CHECK(early<3.0 && late<3.0 && compare(1,pan,1,inner,NULL)>20 && compare(3,pan,0,inner,NULL)>20);
-    now+=200000;epoch++;
-    /* Occlusion: the card is carried to its halfway position. The fixed
-     * overlay and the distant background stay byte exact. The strip the card
-     * leaves shows the background. The strip it is about to cover is the known
-     * weak spot: it may show the card early but never a blend worse than that. */
-    CHECK(frame(card,0,epoch,now,30,60)==0);
-    CHECK(frame(card,1,epoch,now+33333,30,60)==1);
-    const Area body={228,128,292,232},overlay={40,20,120,36},far={320,40,W-40,H-40};
-    const Area trail={196,128,212,232},lead={296,128,320,232};
-    const double carried=compare(1,card,0.5f,body,NULL);
-    const double trailing=compare(1,card,0.5f,trail,NULL);
-    const double leading=compare(1,card,0.5f,lead,NULL),early_card=compare(2,card,0.5f,lead,NULL);
-    printf("mode %u card: body %.2f, trailing edge %.2f, leading edge %.2f (new frame %.2f)\n",
-        mode,carried,trailing,leading,early_card);
-    CHECK(carried<3.0 && trailing<3.0 && leading<=early_card+0.5);
-    CHECK(compare(1,card,0.5f,overlay,&worst)==0 && !worst);
-    CHECK(compare(1,card,0.5f,far,&worst)==0 && !worst);
+
+    /* Three images per interval land on thirds, in order, for medium and
+     * large pans. */
+    static const float thirds[]={18,-75};
+    for(unsigned i=0;i<2;i++,epoch++) {
+        pan_speed=thirds[i];
+        CHECK(frame(pan,0,epoch,now_us,20,60)==0);
+        CHECK(frame(pan,1,epoch,now_us+50000,20,60)==2);
+        const double third=compare(1,pan,1.f/3.f,inner,NULL),two=compare(3,pan,2.f/3.f,inner,NULL);
+        const double h1=compare(1,pan,2.f/3.f,inner,NULL),h2=compare(3,pan,1.f/3.f,inner,NULL);
+        printf("mode %u thirds at %+.0f px: mean error %.2f and %.2f (swapped phases %.2f and %.2f)\n",
+               mode,pan_speed,third,two,h1,h2);
+        CHECK(third<(i?2.0:1.0) && two<(i?2.0:1.0));
+        CHECK(h1>third*2 && h2>two*2);
+        now_us+=200000;
+    }
+
+    /* Beyond the search range, and across an unannounced cut, nothing is
+     * warped. Each of the two images then holds its nearer real frame, so
+     * the picture steps at an even pace. */
+    for(unsigned i=0;i<2;i++,epoch++) {
+        Scene *scene=i?cut:pan;
+        pan_speed=420;
+        CHECK(frame(scene,0,epoch,now_us,20,60)==0);
+        CHECK(frame(scene,1,epoch,now_us+50000,20,60)==2);
+        const double early=compare(1,scene,0,inner,NULL),late=compare(3,scene,1,inner,NULL);
+        debug(1);
+        const double wrong=compare(1,scene,1,inner,NULL),wrong2=compare(3,scene,0,inner,NULL);
+        printf("mode %u %s: first image %.2f from the old frame (%.2f from the new), second %.2f from the new\n",
+            mode,i?"unannounced cut":"out of range (420 px)",early,wrong,late);
+        CHECK(early<3.0 && late<3.0 && wrong>20 && wrong2>20);
+        now_us+=200000;
+    }
+
+    /* Occlusion: the card is carried to its halfway position, the strip it
+     * leaves shows the background from the newer frame and the strip it is
+     * about to cover shows it from the older frame. The fixed overlay and
+     * the distant background stay byte exact. */
+    for(unsigned phases=0;phases<2;phases++,epoch++) {
+        const float f=phases?1.f/3.f:0.5f;
+        CHECK(frame(card,0,epoch,now_us,phases?20:30,60)==0);
+        CHECK(frame(card,1,epoch,now_us+(phases?50000:33333),phases?20:30,60)==1+phases);
+        const float left=200.f+24.f*f;
+        const Area body={(unsigned)left+8,128,(unsigned)left+88,232},overlay={40,20,120,36},far={330,40,W-40,H-40};
+        const Area trail={196,128,(unsigned)left,232},lead={(unsigned)left+84,128,232+96,232};
+        const double carried=compare(1,card,f,body,NULL),body_held=held(card,f,body);
+        const double trailing=compare(1,card,f,trail,NULL),trail_held=held(card,f,trail);
+        const double leading=compare(1,card,f,lead,NULL),lead_held=held(card,f,lead);
+        draw(older,card,0);
+        compare(1,card,f,lead,NULL);
+        const double share=stuck(1,lead);
+        debug(1);
+        printf("mode %u card at phase %.2f: body %.2f (unwarped %.2f), trailing edge %.2f (%.2f), "
+               "leading edge %.2f (%.2f), stuck %.1f%%\n",mode,f,carried,body_held,trailing,trail_held,leading,lead_held,share);
+        CHECK(carried<2.0 && carried<body_held*0.2);
+        CHECK(trailing<3.0 && leading<3.0 && leading<lead_held*0.15);
+        unsigned worst;
+        CHECK(compare(1,card,f,overlay,&worst)==0 && !worst);
+        CHECK(compare(1,card,f,far,&worst)==0 && !worst);
+        if(phases) {
+            const double second=compare(3,card,2.f/3.f,body,NULL);
+            printf("mode %u card at phase 0.67: body %.2f\n",mode,second);
+            CHECK(second<2.0);
+        }
+        now_us+=200000;
+    }
+    /* Both layers move: a sprite followed by the camera over sharp detail. */
+    {
+        CHECK(frame(chase,0,epoch,now_us,30,60)==0);
+        CHECK(frame(chase,1,epoch,now_us+33333,30,60)==1);
+        const Area sprite={233,108,337,242},edges={180,100,460,250};
+        const double body=compare(1,chase,0.5f,sprite,NULL),body_held=held(chase,0.5f,sprite);
+        const double around=compare(1,chase,0.5f,edges,NULL),around_held=held(chase,0.5f,edges);
+        const double all=compare(1,chase,0.5f,inner,NULL),all_held=held(chase,0.5f,inner);
+        printf("mode %u chase: sprite %.2f (unwarped %.2f), sprite edges %.2f (%.2f), picture %.2f (%.2f)\n",
+               mode,body,body_held,around,around_held,all,all_held);
+        CHECK(body<body_held*0.3 && around<around_held*0.3 && all<all_held*0.2);
+        now_us+=200000;epoch++;
+    }
     /* A still image and a cut are passed through untouched. */
-    CHECK(frame(card,1,epoch,now+66666,30,60)==1);
+    CHECK(frame(card,0,epoch,now_us,30,60)==0);
+    CHECK(frame(card,0,epoch,now_us+33333,30,60)==1);
     CHECK(!memcmp(pixels,pixels+BYTES,BYTES));
-    CHECK(frame(pan,0,epoch+1,now+100000,30,60)==0);
+    CHECK(frame(pan,0,epoch+1,now_us+66666,30,60)==0);
+    epoch+=2;now_us+=200000;
     /* Host fixture contract: the stripes land on the half step exactly and the
      * red ramp shows each phase. Both endpoints have identical stripes there,
      * so a plain blend cannot pass. */
-    CHECK(frame(chart,0,epoch+2,now+200000,30,60)==0);
-    CHECK(frame(chart,1,epoch+2,now+233333,30,60)==1);
+    CHECK(frame(chart,0,epoch,now_us,30,60)==0);
+    CHECK(frame(chart,1,epoch,now_us+33333,30,60)==1);
+    if(getenv("VKFI_TEST_DEBUG"))debug(1);
+    if(getenv("VKFI_TEST_DEBUG"))
+        for(unsigned y=0;y<H;y+=45) {
+            printf("chart row %3u:",y);
+            for(unsigned x=24;x<80;x+=2)printf(" %3u/%3u",pixels[BYTES+4*(y*W+x)],pixels[BYTES+4*(y*W+x)+2]);
+            putchar('\n');
+        }
     for(unsigned y=0;y<H;y++)for(unsigned x=32;x<72;x++) {
         const uint8_t *mid=pixels+BYTES+4*(y*W+x);
+        if(getenv("VKFI_TEST_DEBUG") && !(abs(mid[0]-((int)x-8)*2)<=1 && mid[2]==(((x-8)&8)?240:16)))
+            printf("chart off at %u,%u: %u/%u\n",x,y,mid[0],mid[2]);
         CHECK(abs(mid[0]-((int)x-8)*2)<=1 && mid[2]==(((x-8)&8)?240:16));
     }
-    CHECK(frame(chart,0,epoch+3,now+400000,20,60)==0);
-    CHECK(frame(chart,1,epoch+3,now+450000,20,60)==2);
+    epoch++;now_us+=200000;
+    CHECK(frame(chart,0,epoch,now_us,20,60)==0);
+    CHECK(frame(chart,1,epoch,now_us+50000,20,60)==2);
     for(unsigned y=0;y<H;y++) {
         const unsigned at=4*(y*W+57);
         CHECK(abs(pixels[BYTES+at]-103)<=1 && abs(pixels[3*BYTES+at]-93)<=1);
     }
+    epoch++;now_us+=200000;
+    printf("mode %u summary over %u pan scenes: mean error %.2f vs unwarped %.2f (%.1f%%), stuck at newer frame %.2f%%\n",
+           mode,totals[mode].scenes,totals[mode].moved/totals[mode].scenes,totals[mode].unwarped/totals[mode].scenes,
+           100.0*totals[mode].moved/totals[mode].unwarped,totals[mode].stuck/totals[mode].scenes);
+}
+
+static void build(unsigned mode) {
+    const VkfiCreateInfo info={.physical=physical,.device=device,.extent={W,H},.format=format,
+        .final_layout=final,.mode=mode,.shaders=shaders};
+    CHECK(vkfi_create(&info,&resources)==VK_SUCCESS);
+    const VkImageCreateInfo image={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+        .format=format,.extent={W,H,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
+        .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateImage(device,&image,NULL,&output.image)==VK_SUCCESS);
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device,output.image,&req);
+    const VkMemoryAllocateInfo alloc={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize=req.size,.memoryTypeIndex=memory_type(req.memoryTypeBits,0)};
+    CHECK(vkAllocateMemory(device,&alloc,NULL,&output.memory)==VK_SUCCESS);
+    CHECK(vkBindImageMemory(device,output.image,output.memory,0)==VK_SUCCESS);
+    const VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=output.image,
+        .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    CHECK(vkCreateImageView(device,&view,NULL,&output.view)==VK_SUCCESS);
+    const VkFramebufferCreateInfo fb={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=resources.pass,
+        .attachmentCount=1,.pAttachments=&output.view,.width=W,.height=H,.layers=1};
+    CHECK(vkCreateFramebuffer(device,&fb,NULL,&output.framebuffer)==VK_SUCCESS);
+    state=(VkfiState){0};
+}
+static void teardown(void) {
+    vkfi_destroy(&resources);
+    vkDestroyFramebuffer(device,output.framebuffer,NULL);
+    vkDestroyImageView(device,output.view,NULL);
+    vkDestroyImage(device,output.image,NULL);
+    vkFreeMemory(device,output.memory,NULL);
 }
 
 int main(int argc,char **argv) {
     mixed=argc==3 && !strcmp(argv[2],"--mixed");
     CHECK(argc==2 || mixed);
-    const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .apiVersion=mixed?VK_API_VERSION_1_2:VK_API_VERSION_1_1};
+    const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_2};
     const VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance instance;
     uint32_t count=1;
     if(vkCreateInstance(&ii,NULL,&instance)!=VK_SUCCESS)return 77;
     const VkResult found=vkEnumeratePhysicalDevices(instance,&count,&physical);
     if((found!=VK_SUCCESS && found!=VK_INCOMPLETE) || !count)return 77;
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical,&props);
+    if(props.apiVersion<VK_API_VERSION_1_2)return 77; /* the SPIR-V targets Vulkan 1.2 */
     VkQueueFamilyProperties families[16];
     uint32_t family=0,family_count=16;
     vkGetPhysicalDeviceQueueFamilyProperties(physical,&family_count,families);
@@ -406,9 +605,6 @@ int main(int argc,char **argv) {
     VkPhysicalDeviceShaderFloat16Int8Features half_features={
         .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     if(mixed) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(physical,&props);
-        if(props.apiVersion<VK_API_VERSION_1_2)return 77;
         VkPhysicalDeviceFeatures2 features={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&half_features};
         vkGetPhysicalDeviceFeatures2(physical,&features);
         if(!half_features.shaderFloat16)return 77;
@@ -418,16 +614,7 @@ int main(int argc,char **argv) {
         .pQueueCreateInfos=&qi,.pNext=mixed?&half_features:NULL};
     if(vkCreateDevice(physical,&di,NULL,&device)!=VK_SUCCESS)return 77;
     vkGetDeviceQueue(device,family,0,&queue);
-    const VkAttachmentDescription attachment={.format=format,.samples=VK_SAMPLE_COUNT_1_BIT,
-        .loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
-        .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    const VkAttachmentReference reference={0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    const VkSubpassDescription subpass={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount=1,.pColorAttachments=&reference};
-    const VkRenderPassCreateInfo ri={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=1,
-        .pAttachments=&attachment,.subpassCount=1,.pSubpasses=&subpass};
-    CHECK(vkCreateRenderPass(device,&ri,NULL,&pass)==VK_SUCCESS);
+    printf("device: %s, %s shaders\n",props.deviceName,mixed?"mixed-precision":"FP32");
     const VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=4*BYTES,
         .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(device,&bi,NULL,&buffer)==VK_SUCCESS);
@@ -447,11 +634,20 @@ int main(int argc,char **argv) {
     const VkCommandBufferAllocateInfo ci={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
     CHECK(vkAllocateCommandBuffers(device,&ci,&cmd)==VK_SUCCESS);
+    const char *directory=argv[1];
+    shaders=(VkfiShaders){shader(directory,"test_fullscreen"),shader(directory,"frame_pyramid"),
+        shader(directory,"frame_search"),shader(directory,"frame_refine"),shader(directory,"frame_filter"),
+        shader(directory,"frame_midpoint")};
+    /* VKFI_TEST_MODE=n runs a single mode while tuning. */
+    const char *single=getenv("VKFI_TEST_MODE");
+    const unsigned only=single?(unsigned)atoi(single):3;
     for(unsigned mode=0;mode<3;mode++) {
-        build(argv[1],mode);
+        if(only<3 && mode!=only)continue;
+        build(mode);
         check(mode);
         teardown();
     }
-    puts("GPU interpolation passed pan, drift, thirds, out-of-range, occlusion, overlay, still and cut checks");
+    puts("GPU interpolation passed large-pan, sharp-detail, low-contrast, sustained, drift, thirds, "
+         "out-of-range, cut, occlusion, overlay, still and chart checks");
     return 0;
 }

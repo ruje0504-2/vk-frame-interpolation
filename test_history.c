@@ -2,7 +2,7 @@
 #include <assert.h>
 int main(void) {
     const VkExtent2D sizes[]={{960,540},{1280,720},{1920,1080},{2560,1440}};
-    const VkExtent2D grids[]={{120,68},{160,90},{240,135},{320,180}};
+    const VkExtent2D grids[]={{120,67},{160,90},{240,135},{320,180}};
     for(unsigned i=0;i<4;i++) {
         VkExtent2D grid=vkfi_grid(sizes[i]);
         assert(grid.width==grids[i].width && grid.height==grids[i].height);
@@ -56,7 +56,7 @@ int main(void) {
     }
     assert(!vkfi_present_delay(0,5000,60) && !vkfi_present_delay(5000,4000,60) && !vkfi_present_delay(5000,9000,0));
     assert(vkfi_present_delay(5000,9000,60)==12666 && !vkfi_present_delay(5000,30000,60));
-    assert(vkfi_grid_for_mode(sizes[1],1).width==120);
+    assert(vkfi_grid_for_mode(sizes[1],1).width==160);
     assert(vkfi_grid_for_mode(sizes[1],2).width==80);
     VkfiState s={0};
     assert(!vkfi_advance(&s,1,1000));

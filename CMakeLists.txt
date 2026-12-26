@@ -6,23 +6,23 @@ find_program(SPIRV_VAL spirv-val REQUIRED)
 add_library(vkfi INTERFACE)
 target_compile_features(vkfi INTERFACE c_std_11)
 target_include_directories(vkfi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}" "${VULKAN_HEADERS}")
-foreach(source frame_motion.frag frame_midpoint.frag test_fullscreen.vert)
-  get_filename_component(stage "${source}" NAME_WE)
-  set(out "${CMAKE_CURRENT_BINARY_DIR}/${stage}.spv")
+# Every fragment stage is built twice: FP32 (name.spv) and mixed precision
+# (name_mixed.spv, needs shaderFloat16). Each SPIR-V file is validated.
+set(VKFI_SPIRV)
+function(vkfi_spirv source output)
+  set(out "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv")
   add_custom_command(OUTPUT "${out}"
-    COMMAND "${GLSLANG}" --target-env vulkan1.2 -V "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${out}"
+    COMMAND "${GLSLANG}" --target-env vulkan1.2 -V ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${out}"
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${out}"
     DEPENDS "${source}" VERBATIM)
-  add_custom_target(${stage} ALL DEPENDS "${out}")
+  set(VKFI_SPIRV ${VKFI_SPIRV} "${out}" PARENT_SCOPE)
+endfunction()
+foreach(stage frame_pyramid frame_search frame_refine frame_filter frame_midpoint)
+  vkfi_spirv(${stage}.frag ${stage})
+  vkfi_spirv(${stage}.frag ${stage}_mixed -DVKFI_MIXED_PRECISION=1)
 endforeach()
-foreach(stage frame_motion frame_midpoint)
-  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
-    COMMAND "${GLSLANG}" --target-env vulkan1.2 -V -DVKFI_MIXED_PRECISION=1
-            "${CMAKE_CURRENT_SOURCE_DIR}/${stage}.frag" -o "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
-    COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv"
-    DEPENDS ${stage}.frag VERBATIM)
-  add_custom_target(${stage}_mixed ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${stage}_mixed.spv")
-endforeach()
+vkfi_spirv(test_fullscreen.vert test_fullscreen)
+add_custom_target(vkfi_shaders ALL DEPENDS ${VKFI_SPIRV})
 enable_testing()
 add_executable(test-history test_history.c)
 target_link_libraries(test-history PRIVATE vkfi)
@@ -36,7 +36,7 @@ if(VULKAN_LOADER)
   if(NOT MSVC)
     target_link_libraries(test-gpu PRIVATE m)
   endif()
-  add_dependencies(test-gpu frame_motion frame_motion_mixed frame_midpoint frame_midpoint_mixed test_fullscreen)
+  add_dependencies(test-gpu vkfi_shaders)
   add_test(NAME gpu COMMAND test-gpu "${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME gpu-mixed COMMAND test-gpu "${CMAKE_CURRENT_BINARY_DIR}" --mixed)
   set_tests_properties(gpu gpu-mixed PROPERTIES SKIP_RETURN_CODE 77)
