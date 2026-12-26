@@ -16,7 +16,8 @@ vkfi_create builds the whole set in one device-local allocation:
     VkResult result=vkfi_create(&info,&resources); /* vkfi_destroy when done */
 
 * `format` is the output format, a UNORM or SRGB colour format. The two
-  history images use it, so copies stay byte exact.
+  history images use it, so copies stay byte exact. Both dimensions must
+  be positive and at least one must be 31 or larger for five luma levels.
 * `final_layout` is PRESENT_SRC_KHR, TRANSFER_SRC_OPTIMAL or
   COLOR_ATTACHMENT_OPTIMAL. Every output image is left in it.
 * The shader modules come from the SPIR-V that CMakeLists.txt builds:
@@ -26,8 +27,13 @@ vkfi_create builds the whole set in one device-local allocation:
   can be destroyed after vkfi_create returns.
 * The `_mixed` builds (`-DVKFI_MIXED_PRECISION=1`) need the Vulkan
   `shaderFloat16` feature enabled on the device. Each stage can use either
-  build. Coordinates, vectors, candidate ranking and confidences stay in FP32.
-  Sampled values, local costs and per-pixel blending use FP16.
+  build. Coordinates and vector arithmetic stay in FP32. Mixed shaders
+  use FP16 for sampled values, local scores and per-pixel blending.
+* Optionally set `preferred_fragments` to a second VkfiShaders. Each
+  non-null fragment module is tried first with the default vertex shader.
+  Missing or failed overrides use the matching default stage. Bits 0 to 4
+  of `resources.preferred_mask` report successful overrides in the order
+  pyramid, search, refine, filter, midpoint.
 * Output images need colour attachment and transfer source and destination
   usage. Make one framebuffer per output image with `resources.pass`.
 
@@ -75,7 +81,7 @@ previous one, four motion passes and one synthesis follow:
 | pass | target at 1280x720 | work per fragment |
 |------|--------------------|-------------------|
 | pyramid x5 | 640x360 .. 40x22 | 4 bilinear taps |
-| search | 40x22 | 176 candidates x 32 bilinear taps |
+| search | 40x22 | 180 candidates x 32 bilinear taps |
 | refine | 80x45 | up to 20 candidates and cross steps on 1/16 |
 | refine | motion grid | up to 38 luma costs on 1/8, 1/4, 1/2, then about 25 colour costs |
 | filter | motion grid | 35 texel fetches |
@@ -87,7 +93,7 @@ measured on hardware):
 | | mode 0 | mode 1 | mode 2 |
 |-|--------|--------|--------|
 | pyramid | 1.2 M | 1.2 M | 1.2 M |
-| search | 5.0 M | 5.0 M | 5.0 M |
+| search | 5.1 M | 5.1 M | 5.1 M |
 | refine 1/16 | 1.3 M | 0.7 M | 0.7 M |
 | refine grid | 16.3 M | 9.1 M | 2.3 M |
 | filter | 0.5 M | 0.5 M | 0.1 M |
@@ -111,7 +117,7 @@ vkfi_pass pushes one fragment block of VKFI_PUSH_BYTES (32) for every pass.
 | 8 | vec2 | output size in pixels |
 | 16 | float | phase of the synthesized image, otherwise 0 |
 | 20 | float | mode |
-| 24 | float | pyramid: 1 for the RGB source. refine: coarsest level used |
+| 24 | float | pyramid: 1 for the RGB source. refine: coarsest level used. midpoint: 1 for sRGB |
 | 28 | float | refine: finest level used, 0 adds the full-resolution stage |
 
 One set layout of VKFI_BINDINGS (6) combined image samplers, linear filter
@@ -146,7 +152,8 @@ carry the fence that recycles command storage. vkfi_capture is the fixed
 ## Motion estimation
 
 1. **Search (1/32).** For each texel, every whole-texel displacement within
-   +-6 texels (+-192 output pixels per axis), zero and both vectors of the
+   +-6 texels (+-192 output pixels per axis), four axial half-texel
+   shifts and both vectors of the
    previous interval are matched on 4x4 texel blocks. The older picture is
    read at -D/2 and the newer at +D/2, so matching is centred on the
    intermediate time. Costs are zero-mean (fades, flashes and exposure
@@ -167,9 +174,11 @@ carry the fence that recycles command storage. vkfi_capture is the fixed
    away) on the first and last pyramid level, or the distinctness of a
    near-exact whole-pixel colour match.
 4. **Filter.** A confidence-weighted 3x3 vector median. Tiles that no
-   neighbour supports get zero motion and fall back to the real frame. The
-   exception is a tile between two supported motions, a strip only one frame
-   shows, which keeps both. At the picture border a dominant motion agreed
+   neighbour supports normally get zero motion. Out-of-bounds addresses
+   do not count as additional support. A strip between two supported
+   motions keeps both. If seven of nine distributed tiles confidently
+   agree on the exact same nonzero translation, that translation can
+   fill holes and serve as an additional candidate on periodic detail. At the picture border a dominant motion agreed
    by the field is borrowed. Each tile also gets a second layer, the most
    different vector seen at least twice among its neighbours and a ring
    whose radius follows the local motion spread. Of the two, the vector
@@ -185,7 +194,8 @@ one at p + (1-f)*v and mixes them by f.
 
 * Pixels whose largest channel difference between the real frames is at most
   two 8-bit steps are the newer frame, byte for byte, in both precisions
-  (still areas, overlays, dithering).
+  (still areas, overlays, dithering). On sRGB targets this comparison
+  uses encoded values.
 * The background vector is used when its two samples agree clearly better
   than the unwarped pair. Vectors are blended bilinearly between tiles only
   where they agree within half a pixel.
@@ -257,7 +267,9 @@ every image with the known intermediate picture:
 * a card crossing a static background (body, trailing edge, leading edge,
   fixed overlay and distant background byte exact);
 * a sprite chased by a panning camera;
-* the striped host chart.
+* the striped host chart, isolated border outliers and adjacent support.
+
+A second drift check uses an sRGB output in mode 0 or the selected mode.
 
 It also reports how many moving pixels are left showing the newer frame.
 Set VKFI_TEST_DEBUG=motion (or fine, coarse, coarsest) to print error maps

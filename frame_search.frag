@@ -50,8 +50,8 @@ VALUE difference(vec2 c,vec2 D) {
         vec2 o=vec2(i&3,i>>2)-1.5;
         vec2 p=c+(o-half_d)*texel, q=c+(o+half_d)*texel;
         valid[i]=inside(p) && inside(q);
-        a[i]=valid[i] ? VALUE(texture(previous,p).r) : VALUE(0.0);
-        b[i]=valid[i] ? VALUE(texture(current,q).r) : VALUE(0.0);
+        a[i]=valid[i] ? VALUE(textureLod(previous,p,0.0).r) : VALUE(0.0);
+        b[i]=valid[i] ? VALUE(textureLod(current,q,0.0).r) : VALUE(0.0);
         ma+=a[i]; mb+=b[i];
         count+=int(valid[i]);
     }
@@ -114,6 +114,12 @@ void main() {
     for(int y=-6;y<=6;y++)
         for(int x=-6;x<=6;x++)
             if(x!=0 || y!=0)try_vector(vec2(x,y),c);
+    // Include small axial pans that would otherwise fall exactly between
+    // whole texels and lose to a distant copy of a repeating pattern.
+    for(int i=0;i<4;i++) {
+        float delta=(i&1)==0 ? 0.5 : -0.5;
+        try_vector(i<2 ? vec2(delta,0) : vec2(0,delta),c);
+    }
     VALUE m=difference(c,best);
     VALUE l=difference(c,best-vec2(1,0)), r=difference(c,best+vec2(1,0));
     VALUE d=difference(c,best-vec2(0,1)), u=difference(c,best+vec2(0,1));

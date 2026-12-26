@@ -37,12 +37,15 @@ float median9(float v[9]) {
 
 void main() {
     ivec2 q=ivec2(gl_FragCoord.xy), size=textureSize(fine,0);
+    // Clamp addresses, but never count a clamped copy as another vote.
     vec2 v[9];
     VALUE c[9];
     for(int i=0;i<9;i++) {
-        vec4 m=texelFetch(fine,clamp(q+ivec2(i%3-1,i/3-1),ivec2(0),size-1),0);
+        ivec2 pos=q+ivec2(i%3-1,i/3-1);
+        ivec2 bounded=clamp(pos,ivec2(0),size-1);
+        vec4 m=texelFetch(fine,bounded,0);
         v[i]=m.xy;
-        c[i]=confidence(m)*VALUE(i==4?2.0:1.0);
+        c[i]=pos==bounded ? confidence(m)*VALUE(i==4?2.0:1.0) : VALUE(0.0);
     }
     int pick=4;
     float lowest=1e30;
@@ -70,10 +73,15 @@ void main() {
         gy[i]=gm[i].y;
     }
     vec2 global=vec2(median9(gx),median9(gy));
-    int agree=0;
-    for(int i=0;i<9;i++)
+    // A nearly unanimous, high-confidence translation provides a second
+    // candidate where fine detail repeats or the local search has a hole.
+    // Do not extrapolate an arbitrary median into independent motion.
+    int agree=0, exact=0;
+    for(int i=0;i<9;i++) {
         agree+=int(distance(gm[i].xy,global)<=max(1.5,0.03*length(global)) && confidence(gm[i])>VALUE(0.25));
-
+        exact+=int(gm[i].xy==global && gm[i].z>=0.5);
+    }
+    bool pan=exact>=7 && global!=vec2(0) && all(greaterThanEqual(size,ivec2(3)));
     vec2 p=gl_FragCoord.xy/cfg.target;
     // Candidate layers: the direct neighbours and a ring whose radius
     // follows the 1/16 spread around this tile. Smooth surfaces match with
@@ -98,9 +106,11 @@ void main() {
         int k=i<4?i:i+1;
         seen[i]=v[k];
         usable[i]=c[k]>=least;
-        vec4 m=texelFetch(fine,clamp(q+ivec2(k%3-1,k/3-1)*radius,ivec2(0),size-1),0);
+        ivec2 pos=q+ivec2(k%3-1,k/3-1)*radius;
+        ivec2 bounded=clamp(pos,ivec2(0),size-1);
+        vec4 m=texelFetch(fine,bounded,0);
         seen[8+i]=m.xy;
-        usable[8+i]=confidence(m)>=least;
+        usable[8+i]=pos==bounded && confidence(m)>=least;
     }
     for(int i=0;i<16;i++) {
         twice[i]=0;
@@ -121,11 +131,12 @@ void main() {
             for(int i=0;i<16;i++)pair=pair || (twice[i]>0 && distance(seen[i],own)>1.0);
         }
         if(!pair) {
+            // A reliable pan can bridge a low-contrast hole anywhere.
             // At the picture border, where one endpoint of a fast pan leaves
             // the frame, borrow a well supported dominant motion.
             vec2 h=0.5*global/cfg.extent;
             bool border=any(lessThan(min(p-h,p+h),vec2(0))) || any(greaterThan(max(p-h,p+h),vec2(1)));
-            motion=agree>=6 && border ? vec4(global,global) : vec4(0);
+            motion=pan || (agree>=6 && border) ? vec4(global,global) : vec4(0);
             return;
         }
     }
@@ -136,6 +147,13 @@ void main() {
     for(int i=0;i<16;i++) {
         float d=distance(seen[i],own);
         if(twice[i]>0 && d>far) { far=d; other=seen[i]; }
+    }
+    if(pan) {
+        // Snap only within the same layer tolerance as the ring above.
+        // With one distinct local layer, keep it alongside the camera pan.
+        if(own==other)other=global;
+        if(distance(own,global)<=1.5)own=global;
+        if(distance(other,global)<=1.5)other=global;
     }
     bool swap=distance(other,global)<distance(own,global);
     motion=swap ? vec4(other,own) : vec4(own,other);

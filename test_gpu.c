@@ -11,7 +11,7 @@
 
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x); exit(1); } } while(0)
 enum { W=640, H=360, BYTES=W*H*4 };
-static const VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
+static VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
 static const VkImageLayout final=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
 static VkPhysicalDevice physical;
@@ -550,10 +550,67 @@ static void check(unsigned mode) {
            100.0*totals[mode].moved/totals[mode].unwarped,totals[mode].stuck/totals[mode].scenes);
 }
 
+/* Exercise the real filter in isolation. A clamped border texel must not
+ * vote for itself. A genuine pair at the same border must survive. */
+static void check_filter_edges(void) {
+    const VkExtent2D size=resources.grid;
+    const int w=(int)size.width-1,h=(int)size.height-1;
+    const VkOffset2D isolated[]={{0,0},{w,0},{0,h},{w,h},{w/2,0},{w/2,h},{0,h/2},{w,h/2},{w/2,h/2}};
+    const VkOffset2D adjacent[]={{0,0},{1,0}};
+    for(unsigned pair=0;pair<2;pair++) {
+        const VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        CHECK(vkBeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
+        for(unsigned fine=0;fine<2;fine++) {
+            const VkExtent2D area=fine ? size : vkfi_level(resources.extent,3);
+            const VkRenderPassBeginInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass=resources.motion_pass,.framebuffer=fine?resources.fine_target:resources.coarse_target,
+                .renderArea={{0,0},area}};
+            vkCmdBeginRenderPass(cmd,&info,VK_SUBPASS_CONTENTS_INLINE);
+            VkClearAttachment clear={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT};
+            const VkClearRect all={{{0,0},area},0,1};
+            vkCmdClearAttachments(cmd,1,&clear,1,&all);
+            if(fine) {
+                clear.clearValue.color.float32[0]=32.f;
+                clear.clearValue.color.float32[2]=1.f;
+                unsigned count=pair?2u:(unsigned)(sizeof(isolated)/sizeof(*isolated));
+                for(unsigned i=0;i<count;i++) {
+                    const VkClearRect tile={{pair?adjacent[i]:isolated[i],{1,1}},0,1};
+                    vkCmdClearAttachments(cmd,1,&clear,1,&tile);
+                }
+            }
+            vkCmdEndRenderPass(cmd);
+        }
+        vkfi_pass(&resources,cmd,resources.motion_pass,resources.filter,resources.motion_targets[0],
+                  size,resources.filter_set,0,0,0);
+        VkImageMemoryBarrier barrier=vkfi_edge(resources.motion[0],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,0,NULL,0,NULL,1,&barrier);
+        const VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+            .imageExtent={size.width,size.height,1}};
+        vkCmdCopyImageToBuffer(cmd,resources.motion[0],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&copy);
+        CHECK(vkEndCommandBuffer(cmd)==VK_SUCCESS);
+        const VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
+        CHECK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue)==VK_SUCCESS);
+        const uint16_t *field=(const uint16_t *)pixels;
+        if(pair) {
+            // Both layers agree with the two neighbouring inputs (32 in binary16).
+            for(unsigned i=0;i<8;i++)CHECK(field[i]==(i%2?0u:0x5000u));
+        } else {
+            for(unsigned i=0;i<size.width*size.height*4;i++)CHECK(!(field[i]&0x7fffu));
+        }
+    }
+}
+
 static void build(unsigned mode) {
+    // Exercise both partial and complete overrides without changing precision.
+    const VkfiShaders partial={.search=shaders.search,.midpoint=shaders.midpoint};
     const VkfiCreateInfo info={.physical=physical,.device=device,.extent={W,H},.format=format,
-        .final_layout=final,.mode=mode,.shaders=shaders};
+        .final_layout=final,.mode=mode,.shaders=shaders,
+        .preferred_fragments=mode==0?NULL:mode==1?&partial:&shaders};
     CHECK(vkfi_create(&info,&resources)==VK_SUCCESS);
+    CHECK(resources.preferred_mask==(mode==0?0u:mode==1?18u:31u));
     const VkImageCreateInfo image={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
         .format=format,.extent={W,H,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
         .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|
@@ -574,8 +631,8 @@ static void build(unsigned mode) {
     state=(VkfiState){0};
 }
 static void teardown(void) {
-    vkfi_destroy(&resources);
     vkDestroyFramebuffer(device,output.framebuffer,NULL);
+    vkfi_destroy(&resources);
     vkDestroyImageView(device,output.view,NULL);
     vkDestroyImage(device,output.image,NULL);
     vkFreeMemory(device,output.memory,NULL);
@@ -583,6 +640,11 @@ static void teardown(void) {
 
 int main(int argc,char **argv) {
     mixed=argc==3 && !strcmp(argv[2],"--mixed");
+    VkfiResources invalid;
+    VkfiCreateInfo small={.extent={30,30}};
+    CHECK(vkfi_create(&small,&invalid)==VK_ERROR_INITIALIZATION_FAILED && !invalid.device);
+    small.extent=(VkExtent2D){1280,0};
+    CHECK(vkfi_create(&small,&invalid)==VK_ERROR_INITIALIZATION_FAILED && !invalid.device);
     CHECK(argc==2 || mixed);
     const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_2};
     const VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
@@ -645,9 +707,30 @@ int main(int argc,char **argv) {
         if(only<3 && mode!=only)continue;
         build(mode);
         check(mode);
+        check_filter_edges();
         teardown();
     }
+    // A two-code change in a bright sRGB pixel can be much larger than
+    // 2/255 after sampling. The encoded values still have to pass through.
+    format=VK_FORMAT_R8G8B8A8_SRGB;
+    build(only<3?only:0);
+    for(int delta=-2;delta<=2;delta+=2) {
+        drift_steps=delta;
+        CHECK(frame(drift,0,++epoch,now_us,30,60)==0);
+        CHECK(frame(drift,1,epoch,now_us+33333,30,60)==1);
+        CHECK(!memcmp(pixels,pixels+BYTES,BYTES));
+        now_us+=200000;
+    }
+    teardown();
+    const VkShaderModule modules[]={shaders.vertex,shaders.pyramid,shaders.search,shaders.refine,shaders.filter,shaders.midpoint};
+    for(unsigned i=0;i<6;i++)vkDestroyShaderModule(device,modules[i],NULL);
+    vkDestroyCommandPool(device,pool,NULL);
+    vkUnmapMemory(device,memory);
+    vkDestroyBuffer(device,buffer,NULL);
+    vkFreeMemory(device,memory,NULL);
+    vkDestroyDevice(device,NULL);
+    vkDestroyInstance(instance,NULL);
     puts("GPU interpolation passed large-pan, sharp-detail, low-contrast, sustained, drift, thirds, "
-         "out-of-range, cut, occlusion, overlay, still and chart checks");
+         "out-of-range, cut, occlusion, overlay, still, chart, edge support and sRGB drift checks");
     return 0;
 }

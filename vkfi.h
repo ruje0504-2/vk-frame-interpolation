@@ -40,7 +40,7 @@ typedef struct VkfiState {
 
 /* Level k of the pyramid is 1/2^(k+1) of the output, rounded like a mip chain. */
 static inline VkExtent2D vkfi_level(VkExtent2D size,unsigned k) {
-    VkExtent2D e={(size.width+1)/2,(size.height+1)/2};
+    VkExtent2D e={size.width/2+size.width%2,size.height/2+size.height%2};
     for(unsigned i=0;i<k;i++) {
         e.width=e.width>1?e.width/2:1;
         e.height=e.height>1?e.height/2:1;
@@ -72,6 +72,9 @@ typedef struct VkfiCreateInfo {
     unsigned mode;              /* 0 quality, 1 balanced, 2 performance */
     VkfiShaders shaders;
     const VkAllocationCallbacks *allocator;
+    /* Optional fragment overrides, e.g. mixed precision. A missing module
+     * or failed pipeline uses the corresponding default stage above. */
+    const VkfiShaders *preferred_fragments;
 } VkfiCreateInfo;
 
 /* Everything the recorder reads. Slot s of a pair belongs to history[s]. */
@@ -79,6 +82,7 @@ typedef struct VkfiResources {
     VkExtent2D extent,grid;
     unsigned mode;
     VkImageLayout final_layout;
+    bool srgb; /* compare 8-bit drift before sRGB decoding */
     /* pass: output format, initial and final COLOR_ATTACHMENT_OPTIMAL. The
      * caller makes one framebuffer per output image with it. luma_pass and
      * motion_pass: internal, UNDEFINED to SHADER_READ_ONLY_OPTIMAL. */
@@ -98,6 +102,7 @@ typedef struct VkfiResources {
     VkSampler sampler;
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool pool;
+    unsigned preferred_mask; /* bits 0..4: pyramid, search, refine, filter, midpoint */
 } VkfiResources;
 
 static inline void vkfi_reset(VkfiState *s) { s->last_us=0; }
@@ -168,7 +173,8 @@ static inline void vkfi_copy(VkCommandBuffer cmd,VkExtent2D size,VkImage src,VkI
 
 /* One full-screen pass. Push constants: vec2 target size, vec2 output size,
  * float phase, float mode, float first, float last (pyramid: first is 1 for
- * the RGB source; refine: the coarsest and finest pyramid levels used). */
+ * the RGB source; refine: the coarsest and finest pyramid levels used;
+ * synthesis: first is 1 for an sRGB output). */
 static inline void vkfi_pass(const VkfiResources *r,VkCommandBuffer cmd,VkRenderPass pass,VkPipeline pipeline,
         VkFramebuffer target,VkExtent2D size,VkDescriptorSet set,float phase,float first,float last) {
     const VkRenderPassBeginInfo begin={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -190,7 +196,7 @@ static inline void vkfi_pass(const VkfiResources *r,VkCommandBuffer cmd,VkRender
 
 static inline void vkfi_synthesize(const VkfiState *s,const VkfiResources *r,VkCommandBuffer cmd,
                                     VkImage output,VkFramebuffer target,float phase) {
-    vkfi_pass(r,cmd,r->pass,r->interpolate,target,r->extent,r->sets[s->current],phase,0.f,0.f);
+    vkfi_pass(r,cmd,r->pass,r->interpolate,target,r->extent,r->sets[s->current],phase,r->srgb?1.f:0.f,0.f);
     bool readback=r->final_layout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkImageMemoryBarrier b=vkfi_edge(output,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,r->final_layout,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,readback?VK_ACCESS_TRANSFER_READ_BIT:0);
@@ -204,8 +210,8 @@ static inline void vkfi_second(const VkfiState *s,const VkfiResources *r,VkComma
                                VkImage output,VkFramebuffer target) {
     VkImageMemoryBarrier b=vkfi_edge(output,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,NULL,0,NULL,1,&b);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,NULL,0,NULL,1,&b);
     vkfi_synthesize(s,r,cmd,output,target,2.f/3.f);
 }
 
@@ -246,8 +252,11 @@ static inline unsigned vkfi_capture_rate(VkfiState *s,const VkfiResources *r,VkC
         /* No previous vectors for the next pair to start from. */
         const VkClearColorValue zero={{0,0,0,0}};
         const VkImageSubresourceRange range={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-        edges[0]=vkfi_edge(r->motion[slot],VK_IMAGE_LAYOUT_UNDEFINED,dst,0,VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,transfer,0,0,NULL,0,NULL,1,edges);
+        // Consecutive unpaired captures can overwrite an earlier clear
+        // without any intervening shader read of this slot.
+        edges[0]=vkfi_edge(r->motion[slot],VK_IMAGE_LAYOUT_UNDEFINED,dst,
+                           VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdPipelineBarrier(cmd,graphics|transfer,transfer,0,0,NULL,0,NULL,1,edges);
         vkCmdClearColorImage(cmd,r->motion[slot],dst,&zero,1,&range);
         edges[0]=vkfi_edge(r->motion[slot],dst,read,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
         vkCmdPipelineBarrier(cmd,transfer,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,edges);
@@ -372,12 +381,18 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
 #define VKFI__TRY(x) do { if((result=(x))!=VK_SUCCESS) { vkfi_destroy(r); return result; } } while(0)
     VkResult result;
     memset(r,0,sizeof(*r));
+    // Five mip levels require at least 16 texels on one luma axis.
+    if(!info->extent.width || !info->extent.height ||
+       (info->extent.width<31 && info->extent.height<31))return VK_ERROR_INITIALIZATION_FAILED;
     r->device=info->device;
     r->allocator=info->allocator;
     r->extent=info->extent;
     r->mode=info->mode>2?2:info->mode;
     r->grid=vkfi_grid_for_mode(info->extent,r->mode);
     r->final_layout=info->final_layout;
+    r->srgb=info->format==VK_FORMAT_R8G8B8A8_SRGB || info->format==VK_FORMAT_B8G8R8A8_SRGB ||
+            info->format==VK_FORMAT_A8B8G8R8_SRGB_PACK32 || info->format==VK_FORMAT_R8G8B8_SRGB ||
+            info->format==VK_FORMAT_B8G8R8_SRGB;
     const VkDevice d=info->device;
     const VkAllocationCallbacks *a=info->allocator;
 
@@ -539,11 +554,18 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
     vkUpdateDescriptorSets(d,n,writes,0,NULL);
 
     const VkfiShaders *m=&info->shaders;
-    VKFI__TRY(vkfi__pipeline(r,m->vertex,m->pyramid,r->luma_pass,&r->pyramid));
-    VKFI__TRY(vkfi__pipeline(r,m->vertex,m->search,r->motion_pass,&r->search));
-    VKFI__TRY(vkfi__pipeline(r,m->vertex,m->refine,r->motion_pass,&r->refine));
-    VKFI__TRY(vkfi__pipeline(r,m->vertex,m->filter,r->motion_pass,&r->filter));
-    VKFI__TRY(vkfi__pipeline(r,m->vertex,m->midpoint,r->pass,&r->interpolate));
+    const VkfiShaders none={0};
+    const VkfiShaders *alt=info->preferred_fragments?info->preferred_fragments:&none;
+    const VkShaderModule defaults[]={m->pyramid,m->search,m->refine,m->filter,m->midpoint};
+    const VkShaderModule preferred[]={alt->pyramid,alt->search,alt->refine,alt->filter,alt->midpoint};
+    const VkRenderPass passes[]={r->luma_pass,r->motion_pass,r->motion_pass,r->motion_pass,r->pass};
+    VkPipeline *pipelines[]={&r->pyramid,&r->search,&r->refine,&r->filter,&r->interpolate};
+    for(unsigned i=0;i<5;i++) {
+        if(preferred[i] && vkfi__pipeline(r,m->vertex,preferred[i],passes[i],pipelines[i])==VK_SUCCESS)
+            r->preferred_mask|=1u<<i;
+        else
+            VKFI__TRY(vkfi__pipeline(r,m->vertex,defaults[i],passes[i],pipelines[i]));
+    }
 #undef VKFI__TRY
     return VK_SUCCESS;
 }

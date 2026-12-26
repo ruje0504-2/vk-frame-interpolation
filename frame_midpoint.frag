@@ -19,7 +19,7 @@ layout(push_constant) uniform Config {
     vec2 target;   // pixel size of the output
     vec2 extent;   // the same
     float phase;   // time of the image being built, between the two real frames
-    float mode, first, last; // unused here
+    float mode, first, last; // first: sRGB input and output
 } cfg;
 // Builds one intermediate image at full resolution. Each motion tile holds
 // a background and a foreground vector (equal away from motion edges).
@@ -59,13 +59,23 @@ vec2 blend(vec2 a,vec2 b,vec2 c,vec2 d,vec2 t,vec2 nearest) {
     return spread<=0.5 ? mix(mix(a,b,t.x),mix(c,d,t.x),t.y) : nearest;
 }
 
+// texelFetch returns linear values for sRGB views. The drift threshold
+// is defined in the original 8-bit codes, not in linear luminance.
+vec3 srgbCode(vec3 x) {
+    vec3 encoded=mix(1.055*pow(x,vec3(1.0/2.4))-0.055,12.92*x,lessThanEqual(x,vec3(0.0031308)));
+    return round(255.0*encoded);
+}
+
 void main() {
     ivec2 pixel=ivec2(gl_FragCoord.xy);
-    RGBA now=RGBA(texelFetch(current,pixel,0));
-    RGBA old=RGBA(texelFetch(previous,pixel,0));
+    vec4 newer=texelFetch(current,pixel,0), older=texelFetch(previous,pixel,0);
+    RGBA now=RGBA(newer), old=RGBA(older);
     VALUE change=error(old.rgb,now.rgb);
-    if(change<=STILL) {
-        colour=vec4(now);
+    bool still=change<=STILL;
+    if(cfg.first>0.5)
+        still=all(lessThanEqual(abs(srgbCode(newer.rgb)-srgbCode(older.rgb)),vec3(2.0)));
+    if(still) {
+        colour=newer;
         return;
     }
     // Ease small changes through the midpoint, but keep one endpoint at
@@ -88,15 +98,25 @@ void main() {
     vec4 m01=texelFetch(vectors,clamp(base+ivec2(0,1),ivec2(0),grid-1),0);
     vec4 m11=texelFetch(vectors,clamp(base+ivec2(1,1),ivec2(0),grid-1),0);
     vec4 nearest=t.y<0.5 ? (t.x<0.5?m00:m10) : (t.x<0.5?m01:m11);
-    vec2 back=blend(m00.xy,m10.xy,m01.xy,m11.xy,t,nearest.xy)*px;
-    vec2 front=blend(m00.zw,m10.zw,m01.zw,m11.zw,t,nearest.zw)*px;
+    vec2 back=blend(m00.xy,m10.xy,m01.xy,m11.xy,t,nearest.xy);
+    vec2 front=blend(m00.zw,m10.zw,m01.zw,m11.zw,t,nearest.zw);
     float f=cfg.phase;
     // Away from the nearest tile's own edge, a neighbouring tile may hold
     // the other layer: take the vector most different from the background.
     vec2 layers[8]=vec2[8](m00.xy,m00.zw,m10.xy,m10.zw,m01.xy,m01.zw,m11.xy,m11.zw);
     bool borrowed=false;
-    for(int i=0;i<8;i++)
-        if(distance(layers[i]*px,back)>distance(front,back)) { front=layers[i]*px; borrowed=true; }
+    // Measure layer separation in output pixels. A subpixel change is
+    // still the same layer (see blend); do not replace it with a borrowed
+    // vector and thereby lose the tile's own occlusion tests.
+    float separation=distance(front,back);
+    float best=separation+0.5;
+    for(int i=0;i<8;i++) {
+        float d=distance(layers[i],back);
+        if(d>best) { front=layers[i]; best=d; borrowed=true; }
+    }
+    bool layered=borrowed || separation>0.5;
+    back*=px;
+    front*=px;
 
     vec2 a0=p-f*back, b0=p+(1.0-f)*back;
     bool ina=inside(a0), inb=inside(b0);
@@ -108,7 +128,6 @@ void main() {
         colour=vec4(warped);
         return;
     }
-    bool layered=distance(back,front)*max(cfg.extent.x,cfg.extent.y)>0.5;
     if(layered) {
         // An exact two-sided match of the other layer comes first, then the
         // occlusion claims, and only then a merely better two-sided match:
