@@ -100,21 +100,28 @@ void main() {
     bool alone=support<VALUE(1.5);
     VALUE least=alone ? VALUE(0.3) : VALUE(0.15);
     vec2 seen[16];
-    bool usable[16];
-    int twice[16];
+    // One bit per candidate. Only the winner needs a vote count after
+    // the inner loop. Strict comparison preserves the first equal winner.
+    uint usable=0u;
     for(int i=0;i<8;i++) {
         int k=i<4?i:i+1;
         seen[i]=v[k];
-        usable[i]=c[k]>=least;
+        if(c[k]>=least)usable|=1u<<i;
         ivec2 pos=q+ivec2(k%3-1,k/3-1)*radius;
         ivec2 bounded=clamp(pos,ivec2(0),size-1);
         vec4 m=texelFetch(fine,bounded,0);
         seen[8+i]=m.xy;
-        usable[8+i]=pos==bounded && confidence(m)>=least;
+        if(pos==bounded && confidence(m)>=least)usable|=1u<<(8+i);
     }
+    uint supported=0u;
+    int best=-1, most=0;
     for(int i=0;i<16;i++) {
-        twice[i]=0;
-        for(int j=0;j<16;j++)twice[i]+=int(j!=i && usable[i] && usable[j] && distance(seen[j],seen[i])<=1.5);
+        if((usable & (1u<<i))==0u)continue;
+        int count=0;
+        for(int j=0;j<16;j++)
+            count+=int(j!=i && (usable & (1u<<j))!=0u && distance(seen[j],seen[i])<=1.5);
+        if(count>0)supported|=1u<<i;
+        if(count>most) { most=count; best=i; }
     }
 
     if(alone) {
@@ -122,13 +129,10 @@ void main() {
         // that only one frame shows next to a moving edge. In the last case
         // the neighbours hold two well supported motions, and the synthesis
         // pass uses them for one-sided reads; take the most common one first.
-        int best=-1;
-        for(int i=0;i<16;i++)
-            if(twice[i]>0 && (best<0 || twice[i]>twice[best]))best=i;
         bool pair=false;
         if(best>=0) {
             own=seen[best];
-            for(int i=0;i<16;i++)pair=pair || (twice[i]>0 && distance(seen[i],own)>1.0);
+            for(int i=0;i<16;i++)pair=pair || ((supported & (1u<<i))!=0u && distance(seen[i],own)>1.0);
         }
         if(!pair) {
             // A reliable pan can bridge a low-contrast hole anywhere.
@@ -146,7 +150,7 @@ void main() {
     float far=1.0;
     for(int i=0;i<16;i++) {
         float d=distance(seen[i],own);
-        if(twice[i]>0 && d>far) { far=d; other=seen[i]; }
+        if((supported & (1u<<i))!=0u && d>far) { far=d; other=seen[i]; }
     }
     if(pan) {
         // Snap only within the same layer tolerance as the ring above.

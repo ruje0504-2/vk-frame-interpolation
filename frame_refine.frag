@@ -51,6 +51,11 @@ vec3 tap(int i) { // offset and weight
     if(wide)return vec3(i%3-1,i/3-1,1.0);
     return i==0 ? vec3(0,0,2.0) : vec3(vec2((i-1)&1,(i-1)>>1)*2.0-1.0,1.0);
 }
+// Use constant indices for the two passes over each patch. NVN otherwise
+// spills a separate pair of dynamically indexed arrays at every inlined
+// cost call. Keep both the tap order and the five-tap fast path.
+#define EACH_TAP(F) F(0) F(1) F(2) F(3) F(4) if(wide) { F(5) F(6) F(7) F(8) }
+
 // Weighted zero-mean absolute luma difference at half displacement h
 // (normalized), taps one texel apart. Removing the mean difference makes
 // fades, flashes and exposure changes cost nothing. Taps reading outside
@@ -58,19 +63,24 @@ vec3 tap(int i) { // offset and weight
 VALUE difference(int level,vec2 h) {
     vec2 texel=1.0/vec2(textureSize(previous,level));
     VALUE d[9], w[9], mean=VALUE(0.0), weight=VALUE(0.0);
-    int taps=wide?9:5;
-    for(int i=0;i<taps;i++) {
-        vec3 t=tap(i);
-        vec2 a=p-h+t.xy*texel, b=p+h+t.xy*texel;
-        w[i]=inside(a,texel) && inside(b,texel) ? VALUE(t.z) : VALUE(0.0);
-        d[i]=w[i]>VALUE(0.0) ? VALUE(textureLod(previous,a,float(level)).r)-VALUE(textureLod(current,b,float(level)).r) : VALUE(0.0);
-        mean+=w[i]*d[i];
-        weight+=w[i];
+#define LUMA_TAP(i) { \
+        vec3 t=tap(i); \
+        vec2 a=p-h+t.xy*texel, b=p+h+t.xy*texel; \
+        w[i]=inside(a,texel) && inside(b,texel) ? VALUE(t.z) : VALUE(0.0); \
+        d[i]=w[i]>VALUE(0.0) ? VALUE(textureLod(previous,a,float(level)).r)-VALUE(textureLod(current,b,float(level)).r) : VALUE(0.0); \
+        mean+=w[i]*d[i]; \
+        weight+=w[i]; \
     }
+    EACH_TAP(LUMA_TAP)
+#undef LUMA_TAP
     if(weight*VALUE(2.0)<VALUE(wide?9.0:6.0))return NONE;
     mean/=weight;
     VALUE sum=VALUE(0.0);
-    for(int i=0;i<taps;i++)sum+=w[i]*abs(d[i]-mean);
+#define LUMA_RESIDUAL(i) { \
+        sum+=w[i]*abs(d[i]-mean); \
+    }
+    EACH_TAP(LUMA_RESIDUAL)
+#undef LUMA_RESIDUAL
     return sum/weight;
 }
 // The same on the full-resolution colours, one pixel apart.
@@ -78,28 +88,33 @@ VALUE colour_difference(vec2 h) {
     vec2 px=1.0/cfg.extent;
     RGB d[9], mean=RGB(0.0);
     VALUE w[9], weight=VALUE(0.0);
-    int taps=wide?9:5;
-    for(int i=0;i<taps;i++) {
-        vec3 t=tap(i);
-        vec2 a=p-h+t.xy*px, b=p+h+t.xy*px;
-        w[i]=inside(a,px) && inside(b,px) ? VALUE(t.z) : VALUE(0.0);
-        d[i]=w[i]>VALUE(0.0) ? RGB(textureLod(previous_rgb,a,0.0).rgb)-RGB(textureLod(current_rgb,b,0.0).rgb) : RGB(0.0);
-        mean+=w[i]*d[i];
-        weight+=w[i];
+#define COLOUR_TAP(i) { \
+        vec3 t=tap(i); \
+        vec2 a=p-h+t.xy*px, b=p+h+t.xy*px; \
+        w[i]=inside(a,px) && inside(b,px) ? VALUE(t.z) : VALUE(0.0); \
+        d[i]=w[i]>VALUE(0.0) ? RGB(textureLod(previous_rgb,a,0.0).rgb)-RGB(textureLod(current_rgb,b,0.0).rgb) : RGB(0.0); \
+        mean+=w[i]*d[i]; \
+        weight+=w[i]; \
     }
+    EACH_TAP(COLOUR_TAP)
+#undef COLOUR_TAP
     if(weight*VALUE(2.0)<VALUE(wide?9.0:6.0))return NONE;
     mean/=weight;
     VALUE sum=VALUE(0.0);
-    for(int i=0;i<taps;i++) {
-        RGB e=abs(d[i]-mean);
-        sum+=w[i]*(e.r+e.g+e.b);
+#define COLOUR_RESIDUAL(i) { \
+        RGB e=abs(d[i]-mean); \
+        sum+=w[i]*(e.r+e.g+e.b); \
     }
+    EACH_TAP(COLOUR_RESIDUAL)
+#undef COLOUR_RESIDUAL
     // The part of the mean difference that differs between the channels
     // counts: fades and dithering shift all channels alike, but a moving
     // colour ramp only differs from a still one by such an offset.
     RGB o=abs(mean-RGB((mean.r+mean.g+mean.b)/VALUE(3.0)));
     return sum/weight+OFFSET*(o.r+o.g+o.b);
 }
+#undef EACH_TAP
+
 // How clearly a match stands out: the relative rise of the cost one texel
 // of displacement away. Near 1 for a sharp unique match, near 0 in flat or
 // unrelated pictures. Sides outside the picture do not count.
@@ -114,10 +129,20 @@ float distinct(VALUE m,VALUE l,VALUE r,VALUE d,VALUE u) {
 }
 // Level -1 is the full-resolution colour picture.
 VALUE cost(int level,vec2 h) { return level<0 ? colour_difference(h) : difference(level,h); }
-float median3(float a,float b,float c) { return max(min(a,b),min(max(a,b),c)); }
-float median9(float v[9]) {
-    return median3(median3(v[0],v[1],v[2]),median3(v[3],v[4],v[5]),median3(v[6],v[7],v[8]));
+
+// Keep a single cost call site for the four neighbours. Direction order
+// also defines the tie break in the descent below.
+void cross_cost(int level,vec2 h,vec2 step,out VALUE l,out VALUE r,out VALUE d,out VALUE u) {
+    for(int axis=0;axis<4;axis++) {
+        vec2 offset=axis<2?vec2(step.x,0):vec2(0,step.y);
+        VALUE side=cost(level,h+((axis&1)==0?-offset:offset));
+        if(axis==0)l=side;
+        else if(axis==1)r=side;
+        else if(axis==2)d=side;
+        else u=side;
+    }
 }
+vec2 median3(vec2 a,vec2 b,vec2 c) { return max(min(a,b),min(max(a,b),c)); }
 float vertex(VALUE l,VALUE m,VALUE r) {
     if(max(l,r)>=NONE)return 0.0;
     float den=float(l)+float(r)-2.0*float(m);
@@ -166,9 +191,9 @@ void main() {
     // median of the nine coarser vectors, so repeating patterns (windows,
     // fences, tiles) do not pull single places onto a wrong period while a
     // clearly better match across a motion edge still wins.
-    float xs[9], ys[9];
-    for(int i=0;i<9;i++) { xs[i]=candidates[i].x; ys[i]=candidates[i].y; }
-    vec2 prior=vec2(median9(xs),median9(ys));
+    vec2 prior=median3(median3(candidates[0],candidates[1],candidates[2]),
+                       median3(candidates[3],candidates[4],candidates[5]),
+                       median3(candidates[6],candidates[7],candidates[8]));
     vec2 cell=cfg.extent/vec2(textureSize(previous,first));
     float near=0.5*max(cell.x,cell.y);
     vec2 h=candidates[0]*half_scale;
@@ -190,8 +215,7 @@ void main() {
         vec2 step=0.5/(level<0?cfg.extent:vec2(textureSize(previous,level)));
         if(level<first)s=cost(level,h);
         for(int move=0;move<2;move++) {
-            l=cost(level,h-vec2(step.x,0)); r=cost(level,h+vec2(step.x,0));
-            d=cost(level,h-vec2(0,step.y)); u=cost(level,h+vec2(0,step.y));
+            cross_cost(level,h,step,l,r,d,u);
             VALUE m=min(min(l,r),min(d,u));
             if(m<s && move==0) {
                 h+=m==l?vec2(-step.x,0):m==r?vec2(step.x,0):m==d?vec2(0,-step.y):vec2(0,step.y);
@@ -235,8 +259,8 @@ void main() {
         // channel) stands out one pixel away; unrelated pictures never get there.
         if(D==round(D) && a<=VALUE(0.015)) {
             vec2 one=2.0*half_scale;
-            exact=distinct(a,colour_difference(D*half_scale-vec2(one.x,0)),colour_difference(D*half_scale+vec2(one.x,0)),
-                           colour_difference(D*half_scale-vec2(0,one.y)),colour_difference(D*half_scale+vec2(0,one.y)));
+            cross_cost(-1,D*half_scale,one,l,r,d,u);
+            exact=distinct(a,l,r,d,u);
         }
     }
 
