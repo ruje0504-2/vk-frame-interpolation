@@ -56,6 +56,9 @@ int main(void) {
     }
     assert(!vkfi_present_delay(0,5000,60) && !vkfi_present_delay(5000,4000,60) && !vkfi_present_delay(5000,9000,0));
     assert(vkfi_present_delay(5000,9000,60)==12666 && !vkfi_present_delay(5000,30000,60));
+    /* Residual blocks per mode, and the stage bits earlier callers rely on. */
+    assert(vkfi_blocks(0)==2 && vkfi_blocks(1)==1 && vkfi_blocks(2)==1);
+    assert(VKFI_PYRAMID==0 && VKFI_SEARCH==1 && VKFI_REFINE==2 && VKFI_FILTER==3 && VKFI_MIDPOINT==4);
     assert(vkfi_grid_for_mode(sizes[1],1).width==160);
     assert(vkfi_grid_for_mode(sizes[1],2).width==80);
     VkfiState s={0};

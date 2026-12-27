@@ -11,154 +11,135 @@ layout(push_constant) uniform Config {
     float phase, mode, first, last; // unused here
 } cfg;
 // Spatial regularization and layer assignment for one motion tile.
-// 1. A confidence-weighted vector median of the 3x3 neighbourhood removes
-//    outliers without averaging across motion boundaries.
-// 2. Tiles without enough confident support get no motion at all, which
-//    the synthesis pass turns into the plain real-frame fallback (scene cuts,
-//    motion beyond the search range), unless two supported motions meet
-//    there: then the tile is a strip only one frame shows and keeps both.
-// 3. The most different confident vector nearby, seen at least twice and
-//    searched over a radius that grows with the local spread of the 1/16
-//    field, is kept as the second layer, so pixels near a moving edge can
-//    pick either side.
+// 1. The confident vectors of the neighbours, of a ring whose radius grows
+//    with the local spread of the 1/16 field and of a ring halfway to it are
+//    sorted into the tile's own motion and up to three others while they are
+//    read, without keeping the list. Under zoom and rotation the own motion
+//    changes from tile to tile; it is followed along the slope of the 1/16
+//    field, so it is not mistaken for a second layer.
+// 2. A confident vector that a neighbour shares is kept. Otherwise the best
+//    supported motion around takes its place, and without one the tile gets
+//    no motion at all, which the synthesis turns into the real frames (scene
+//    cuts, motion beyond the search range).
+// 3. The best supported different motion, seen about once or more, is the
+//    second layer, so pixels near a moving edge can pick either side.
 // 4. Of the two, the vector closer to the dominant (camera) motion is
 //    stored first as the background; the other occludes it.
 // Vectors stay in FP32; the mixed build uses FP16 for the weights only.
-layout(binding=4) uniform sampler2D fine;    // refined vectors: xy, distinctness, residual
-layout(binding=5) uniform sampler2D coarse;  // 1/16 vectors: xy, distinctness, residual
+layout(binding=4) uniform sampler2D fine;    // xy, explained share (+1 for an object), cost
+layout(binding=5) uniform sampler2D coarse;  // 1/16 vectors
 layout(location=0) out vec4 motion;          // background xy, foreground xy, output pixels
 
-VALUE confidence(vec4 m) { return VALUE(smoothstep(0.1,0.35,m.z)); }
-float median3(float a,float b,float c) { return max(min(a,b),min(max(a,b),c)); }
-float median9(float v[9]) {
-    // Median of medians is exact enough for a dominant-motion estimate.
-    return median3(median3(v[0],v[1],v[2]),median3(v[3],v[4],v[5]),median3(v[6],v[7],v[8]));
+const float SAME=1.5, APART=2.5; // output pixels
+vec2 own;
+vec3 one, two, three; // other motions around: vector and weight
+float support;        // weight of the tile's own motion
+
+float confidence(float share) {
+    // An object match (frame_objects) is much stronger evidence than a block.
+    return share>1.0 ? 2.0*smoothstep(0.3,0.6,share-1.0) : smoothstep(0.3,0.75,share);
 }
+bool holds(vec3 slot,vec2 v) { return slot.z>0.0 && distance(slot.xy,v)<=SAME; }
+// An empty slot takes the vector. A full one loses a third of its weight,
+// so a slot opened by an outlier is freed again.
+vec3 enter(vec3 slot,vec2 v,float w) { return slot.z<=0.0 ? vec3(v,w) : vec3(slot.xy,slot.z-0.34*w); }
+// `grown` is the own motion expected at the voter's place, `range` the
+// distance to it that still counts as the same.
+void vote(vec2 v,float w,vec2 grown,float range) {
+    if(min(distance(v,own),distance(v,grown))<=range)support+=w;
+    else if(holds(one,v))one.z+=w;
+    else if(holds(two,v))two.z+=w;
+    else if(holds(three,v))three.z+=w;
+    else if(one.z<=two.z && one.z<=three.z)one=enter(one,v,w);
+    else if(two.z<=three.z)two=enter(two,v,w);
+    else three=enter(three,v,w);
+}
+// The better of the best second layer so far and a slot; distance helps a
+// little, so the scenery behind two similar motions wins.
+vec3 further(vec3 best,vec3 slot,vec2 from) {
+    float d=distance(slot.xy,from), w=slot.z*(1.0+0.05*min(d,20.0));
+    return d>APART && w>best.z ? vec3(slot.xy,w) : best;
+}
+vec2 median3(vec2 a,vec2 b,vec2 c) { return max(min(a,b),min(max(a,b),c)); }
 
 void main() {
     ivec2 q=ivec2(gl_FragCoord.xy), size=textureSize(fine,0);
-    // Clamp addresses, but never count a clamped copy as another vote.
-    vec2 v[9];
-    VALUE c[9];
-    for(int i=0;i<9;i++) {
-        ivec2 pos=q+ivec2(i%3-1,i/3-1);
-        ivec2 bounded=clamp(pos,ivec2(0),size-1);
-        vec4 m=texelFetch(fine,bounded,0);
-        v[i]=m.xy;
-        c[i]=pos==bounded ? confidence(m)*VALUE(i==4?2.0:1.0) : VALUE(0.0);
-    }
-    int pick=4;
-    float lowest=1e30;
-    for(int k=0;k<9;k++) {
-        if(c[k]<=VALUE(0.0))continue;
-        float total=0.0;
-        for(int j=0;j<9;j++)total+=float(c[j])*distance(v[k],v[j]);
-        if(total<lowest) { lowest=total; pick=k; }
-    }
-    vec2 own=v[pick];
-    // Support counts the centre once: a lone tile, however confident, is
-    // not enough without a neighbour that agrees.
-    VALUE support=VALUE(0.0);
-    for(int j=0;j<9;j++)
-        if(distance(v[j],own)<=max(1.0,0.1*length(own)))support+=c[j]*VALUE(j==4?0.5:1.0);
+    vec4 here=texelFetch(fine,q,0);
+    own=here.xy;
 
-    // Dominant motion: median of the refined field at nine fixed points,
-    // kept only when most of them agree and match well.
-    ivec2 cs=textureSize(coarse,0);
-    float gx[9], gy[9];
-    vec4 gm[9];
-    for(int i=0;i<9;i++) {
-        gm[i]=texelFetch(fine,ivec2(vec2(i%3*2+1,i/3*2+1)/6.0*vec2(size)),0);
-        gx[i]=gm[i].x;
-        gy[i]=gm[i].y;
-    }
-    vec2 global=vec2(median9(gx),median9(gy));
-    // A nearly unanimous, high-confidence translation provides a second
-    // candidate where fine detail repeats or the local search has a hole.
-    // Do not extrapolate an arbitrary median into independent motion.
+    // Dominant motion: median of nine places spread over the picture. A
+    // nearly unanimous translation can bridge holes and is a second
+    // candidate where fine detail repeats. Do not extrapolate an arbitrary
+    // median into independent motion.
+#define SPREAD(x,y) texelFetch(fine,ivec2(vec2(x,y)/6.0*vec2(size)),0)
+    vec2 global=median3(median3(SPREAD(1,1).xy,SPREAD(3,1).xy,SPREAD(5,1).xy),
+                        median3(SPREAD(1,3).xy,SPREAD(3,3).xy,SPREAD(5,3).xy),
+                        median3(SPREAD(1,5).xy,SPREAD(3,5).xy,SPREAD(5,5).xy));
     int agree=0, exact=0;
     for(int i=0;i<9;i++) {
-        agree+=int(distance(gm[i].xy,global)<=max(1.5,0.03*length(global)) && confidence(gm[i])>VALUE(0.25));
-        exact+=int(gm[i].xy==global && gm[i].z>=0.5);
+        vec4 m=SPREAD(i%3*2+1,i/3*2+1);
+        agree+=int(distance(m.xy,global)<=max(SAME,0.03*length(global)) && confidence(m.z)>0.25);
+        exact+=int(m.xy==global && m.z>=0.5);
     }
     bool pan=exact>=7 && global!=vec2(0) && all(greaterThanEqual(size,ivec2(3)));
-    vec2 p=gl_FragCoord.xy/cfg.target;
-    // Candidate layers: the direct neighbours and a ring whose radius
-    // follows the 1/16 spread around this tile. Smooth surfaces match with
-    // little distinctness, so a modest confidence is enough here; being seen
-    // twice keeps outliers out.
-    ivec2 cq=clamp(ivec2(p*vec2(cs)),ivec2(0),cs-1);
-    float spread=0.0;
-    for(int i=0;i<9;i++)
-        spread=max(spread,distance(texelFetch(coarse,clamp(cq+ivec2(i%3-1,i/3-1),ivec2(0),cs-1),0).xy,own));
-    vec2 tile=cfg.extent/vec2(size);
+
     // The strip only one frame shows is up to half the motion difference
     // wide, plus the tiles whose coarse match straddles the edge.
-    int radius=int(clamp(round(0.6*spread/max(tile.x,tile.y))+1.0,2.0,8.0));
-    // A candidate must be seen at least twice, so a lone outlier is never a
-    // layer. Tiles without their own match only take clearly matched ones.
-    bool alone=support<VALUE(1.5);
-    VALUE least=alone ? VALUE(0.3) : VALUE(0.15);
-    vec2 seen[16];
-    // One bit per candidate. Only the winner needs a vote count after
-    // the inner loop. Strict comparison preserves the first equal winner.
-    uint usable=0u;
-    for(int i=0;i<8;i++) {
-        int k=i<4?i:i+1;
-        seen[i]=v[k];
-        if(c[k]>=least)usable|=1u<<i;
-        ivec2 pos=q+ivec2(k%3-1,k/3-1)*radius;
-        ivec2 bounded=clamp(pos,ivec2(0),size-1);
-        vec4 m=texelFetch(fine,bounded,0);
-        seen[8+i]=m.xy;
-        if(pos==bounded && confidence(m)>=least)usable|=1u<<(8+i);
-    }
-    uint supported=0u;
-    int best=-1, most=0;
-    for(int i=0;i<16;i++) {
-        if((usable & (1u<<i))==0u)continue;
-        int count=0;
-        for(int j=0;j<16;j++)
-            count+=int(j!=i && (usable & (1u<<j))!=0u && distance(seen[j],seen[i])<=1.5);
-        if(count>0)supported|=1u<<i;
-        if(count>most) { most=count; best=i; }
+    ivec2 cs=textureSize(coarse,0), cq=ivec2(gl_FragCoord.xy/cfg.target*vec2(cs));
+#define COARSE(x,y) texelFetch(coarse,clamp(cq+ivec2(x,y),ivec2(0),cs-1),0).xy
+    vec2 c=COARSE(0,0), l=COARSE(-1,0), r=COARSE(1,0), t=COARSE(0,-1), d=COARSE(0,1);
+    float spread=max(max(max(distance(c,own),distance(l,own)),max(distance(r,own),distance(t,own))),
+                     max(max(distance(d,own),distance(COARSE(-1,-1),own)),
+                         max(distance(COARSE(1,-1),own),max(distance(COARSE(-1,1),own),distance(COARSE(1,1),own)))));
+    // Its change per tile, where it is linear and not a step between motions.
+    vec2 k=0.5*vec2(cs)/vec2(size), sx=vec2(0), sy=vec2(0);
+    if(cq.x>0 && cq.x+1<cs.x && distance(l+r,2.0*c)<=2.5)sx=(r-l)*k.x;
+    if(cq.y>0 && cq.y+1<cs.y && distance(t+d,2.0*c)<=2.5)sy=(d-t)*k.y;
+    vec2 tile=cfg.extent/vec2(size);
+    int radius=int(clamp(floor(0.6*spread/max(tile.x,tile.y)+0.5)+1.0,2.0,8.0)), middle=(radius+1)/2;
+    if(middle<2)middle=radius+1;
+
+    one=two=three=vec3(0);
+    support=0.0;
+    for(int i=0;i<24;i++) {
+        int n=(i&7)+int((i&7)>3), away=i<8?1:i<16?radius:middle;
+        ivec2 o=(ivec2(n%3,n/3)-1)*away, at=q+o;
+        // Never count a clamped copy as another vote.
+        if(at!=clamp(at,ivec2(0),size-1))continue;
+        vec4 m=texelFetch(fine,at,0);
+        float w=confidence(m.z);
+        if(w>0.15)vote(m.xy,w,own+float(o.x)*sx+float(o.y)*sy,1.25+0.25*float(away));
     }
 
-    if(alone) {
-        // No local match: a cut, motion beyond the search range, or a strip
-        // that only one frame shows next to a moving edge. In the last case
-        // the neighbours hold two well supported motions, and the synthesis
-        // pass uses them for one-sided reads; take the most common one first.
-        bool pair=false;
-        if(best>=0) {
-            own=seen[best];
-            for(int i=0;i<16;i++)pair=pair || ((supported & (1u<<i))!=0u && distance(seen[i],own)>1.0);
-        }
-        if(!pair) {
-            // A reliable pan can bridge a low-contrast hole anywhere.
-            // At the picture border, where one endpoint of a fast pan leaves
-            // the frame, borrow a well supported dominant motion.
-            vec2 h=0.5*global/cfg.extent;
-            bool border=any(lessThan(min(p-h,p+h),vec2(0))) || any(greaterThan(max(p-h,p+h),vec2(1)));
-            motion=pan || (agree>=6 && border) ? vec4(global,global) : vec4(0);
-            return;
-        }
+    // The first layer: the own vector, or the best supported one around.
+    vec3 near=vec3(0,0,1);
+    if(confidence(here.z)>0.3 && support+(here.z>1.0?1.0:0.0)>=0.75)near=vec3(own,1e3);
+    else {
+        if(support>near.z)near=vec3(own,support);
+        if(one.z>near.z)near=one;
+        if(two.z>near.z)near=two;
+        if(three.z>near.z)near=three;
     }
-
-    // Second layer: the most different candidate.
-    vec2 other=own;
-    float far=1.0;
-    for(int i=0;i<16;i++) {
-        float d=distance(seen[i],own);
-        if((supported & (1u<<i))!=0u && d>far) { far=d; other=seen[i]; }
+    if(near.z<=1.0) {
+        // No match here or around: a cut, motion beyond the search range or
+        // a flat area. At the picture border, where one endpoint of a fast
+        // pan leaves the frame, borrow a well supported dominant motion.
+        vec2 p=gl_FragCoord.xy/cfg.target, h=abs(0.5*global/cfg.extent);
+        bool border=any(lessThan(p-h,vec2(0))) || any(greaterThan(p+h,vec2(1)));
+        motion=pan || (agree>=6 && border) ? vec4(global,global) : vec4(0);
+        return;
     }
+    vec3 far=vec3(near.xy,0.9);
+    far=further(far,vec3(own,support),near.xy);
+    far=further(far,one,near.xy);
+    far=further(far,two,near.xy);
+    far=further(far,three,near.xy);
+    vec2 a=near.xy, b=far.xy;
     if(pan) {
-        // Snap only within the same layer tolerance as the ring above.
         // With one distinct local layer, keep it alongside the camera pan.
-        if(own==other)other=global;
-        if(distance(own,global)<=1.5)own=global;
-        if(distance(other,global)<=1.5)other=global;
+        if(a==b)b=global;
+        if(distance(a,global)<=SAME)a=global;
+        if(distance(b,global)<=SAME)b=global;
     }
-    bool swap=distance(other,global)<distance(own,global);
-    motion=swap ? vec4(other,own) : vec4(own,other);
+    motion=distance(b,global)<distance(a,global) ? vec4(b,a) : vec4(a,b);
 }

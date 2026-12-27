@@ -11,29 +11,34 @@ vkfi_create builds the whole set in one device-local allocation:
 
     VkfiCreateInfo info={.physical=gpu,.device=device,.extent=size,
         .format=swapchain_format,.final_layout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        .mode=1,.shaders={vertex,pyramid,search,refine,filter,midpoint}};
+        .mode=1,.shaders={.vertex=...,.pyramid=...,.search=...,.refine=...,
+            .propagate=...,.objects=...,.filter=...,.flow=...,.context=...,
+            .network=...,.midpoint=...}};
     VkfiResources resources;
     VkResult result=vkfi_create(&info,&resources); /* vkfi_destroy when done */
 
 * `format` is the output format, a UNORM or SRGB colour format. The two
-  history images use it, so copies stay byte exact. Both dimensions must
-  be positive and at least one must be 31 or larger for five luma levels.
+  history images use it, so copies stay byte exact. SRGB formats work in
+  linear light. The network was trained on encoded values, so prefer the
+  UNORM format of the same images. Both dimensions must be positive and at
+  least one must be 31 or larger for five luma levels.
 * `final_layout` is PRESENT_SRC_KHR, TRANSFER_SRC_OPTIMAL or
   COLOR_ATTACHMENT_OPTIMAL. Every output image is left in it.
-* The shader modules come from the SPIR-V that CMakeLists.txt builds:
-  frame_pyramid, frame_search, frame_refine, frame_filter and
-  frame_midpoint, plus a vertex stage that draws a full-screen triangle from
-  three vertices without inputs (test_fullscreen.vert is a sample). Modules
-  can be destroyed after vkfi_create returns.
+* The shader modules come from the SPIR-V that CMakeLists.txt builds from
+  frame_NAME.frag, one per stage and all ten required, plus a vertex stage
+  that draws a full-screen triangle from three vertices without inputs
+  (test_fullscreen.vert is a sample). Modules can be destroyed after
+  vkfi_create returns.
 * The `_mixed` builds (`-DVKFI_MIXED_PRECISION=1`) need the Vulkan
   `shaderFloat16` feature enabled on the device. Each stage can use either
-  build. Coordinates and vector arithmetic stay in FP32. Mixed shaders
-  use FP16 for sampled values, local scores and per-pixel blending.
+  build. Coordinates and vector arithmetic stay in FP32. Mixed shaders use
+  FP16 for sampled values, matching costs, the network and blending.
 * Optionally set `preferred_fragments` to a second VkfiShaders. Each
   non-null fragment module is tried first with the default vertex shader.
-  Missing or failed overrides use the matching default stage. Bits 0 to 4
-  of `resources.preferred_mask` report successful overrides in the order
-  pyramid, search, refine, filter, midpoint.
+  Missing or failed overrides use the matching default stage. Bit VKFI_x of
+  `resources.preferred_mask` reports a successful override of stage x. The
+  first five bits are unchanged (pyramid, search, refine, filter, midpoint),
+  followed by propagate, objects, flow, context and network.
 * Output images need colour attachment and transfer source and destination
   usage. Make one framebuffer per output image with `resources.pass`.
 
@@ -45,67 +50,94 @@ and descriptor contents.
 | image | format | size at 1280x720 | per |
 |-------|--------|------------------|-----|
 | history[2] | output format | 1280x720 | real frame |
-| luma[2] | R16_SFLOAT, 5 mips | 640x360 .. 40x22 | real frame |
+| half[2] | R16_SFLOAT | 640x360 | real frame |
+| luma[2] | R16G16B16A16_SFLOAT, 4 mips | 320x180 .. 40x22 | real frame |
 | coarsest | R16G16B16A16_SFLOAT | 40x22 | pair, scratch |
-| coarse | R16G16B16A16_SFLOAT | 80x45 | pair, scratch |
+| rough, coarse, found | R16G16B16A16_SFLOAT | 80x45 | pair, scratch |
 | fine | R16G16B16A16_SFLOAT | motion grid | pair, scratch |
 | motion[2] | R16G16B16A16_SFLOAT | motion grid | pair, kept for the next one |
+| field | R16G16B16A16_SFLOAT | 320x180 | pair, scratch |
+| state[2] | R16G16B16A16_SFLOAT | 320x180 | image, scratch |
 
-At 1280x720 in modes 0 and 1 that is about 7.0 MiB of history, 1.2 MiB of
-pyramids and 0.4 MiB of vector fields.
+At 1280x720 in modes 0 and 1 that is 7.0 MiB of history, 2.0 MiB of
+pyramids and 1.7 MiB of vectors and network state, 10.8 MiB together (mode 2:
+10.6 MiB, release 184bfa9: 8.6 MiB), before the driver's alignment.
 
-Motion fields store full frame-to-frame displacements in output pixels. The
-search, coarse and fine fields hold a vector, its distinctness and the
-residual cost. The motion field holds a background and a foreground vector
-per tile (equal away from motion edges).
+A texel of `luma` holds a 2x2 quad: the box-filtered luma at its own
+position and one level texel to the right, below and both. One bilinear
+read therefore returns four luma samples, which is what makes the matching
+cheap. Motion fields store full frame-to-frame displacements in output
+pixels. `fine` holds a vector, the share of the local contrast it explains
+(plus 1 when it comes from an object match) and how sure the picture is as a
+whole, which is the same in every texel. `motion` and `field` hold a
+background and a foreground vector (equal away from motion edges).
 
 ## Modes
 
-| mode | motion grid | tile | match taps | grid at 1280x720 |
-|------|-------------|------|------------|------------------|
-| 0 quality | 1/8 | 8 px | 3x3 | 160x90 |
-| 1 balanced | 1/8 | 8 px | 5 (centre and diagonals) | 160x90 |
-| 2 performance | 1/16 | 16 px | 5 (centre and diagonals) | 80x45 |
+| mode | motion grid | tile | residual blocks | grid at 1280x720 |
+|------|-------------|------|-----------------|------------------|
+| 0 quality | 1/8 | 8 px | 2 | 160x90 |
+| 1 balanced | 1/8 | 8 px | 1 | 160x90 |
+| 2 performance | 1/16 | 16 px | 1 | 80x45 |
 
-vkfi_grid_for_mode(size, mode) returns the grid; vkfi_grid is mode 0. The
-pyramid, the coarse search and the full-resolution synthesis are the same in
+vkfi_grid_for_mode(size, mode) returns the grid, vkfi_grid is mode 0 and
+vkfi_blocks(mode) the number of residual blocks. The search range, the
+pyramid, the sampling and the full-resolution synthesis are the same in
 every mode.
 
 ## Passes
 
-Every real frame: one copy into the history slot and five pyramid passes,
-each a 4x4 box from four bilinear taps of the previous level. The first
-level converts RGB to luma (0.25, 0.5, 0.25). When the frame pairs with the
-previous one, four motion passes and one synthesis follow:
+Every real frame: one copy into the history slot and five pyramid passes.
+When the frame pairs with the previous one, seven motion passes follow, and
+then three or four passes per intermediate image:
 
 | pass | target at 1280x720 | work per fragment |
 |------|--------------------|-------------------|
-| pyramid x5 | 640x360 .. 40x22 | 4 bilinear taps |
-| search | 40x22 | 180 candidates x 32 bilinear taps |
-| refine | 80x45 | up to 20 candidates and cross steps on 1/16 |
-| refine | motion grid | up to 38 luma costs on 1/8, 1/4, 1/2, then about 25 colour costs |
-| filter | motion grid | 35 texel fetches |
-| midpoint | 1280x720 | 6 to 12 fetches |
+| pyramid, first level | 640x360 | 4 reads of the frame |
+| pyramid, four packed levels | 320x180 .. 40x22 | 9 reads each |
+| search | 40x22 | up to 72 candidates and 5 for the half steps, 8 packed reads each |
+| refine | 80x45 | 24 candidates and up to 9 steps, 8 packed reads each, 31 fetches |
+| propagate, 1/16 | 80x45 | up to 10 candidates, 16 reads each, 18 fetches |
+| objects | 80x45 | 1 fetch, and about 2,900 packed reads for a tile that searches |
+| propagate, motion grid | 160x90 (mode 2: 80x45) | up to 5 candidates (mode 2: 2), an object, two least-squares steps, 16 to 32 reads each, up to 20 colour reads, 63 to 66 fetches |
+| filter | 160x90 (mode 2: 80x45) | 52 fetches |
+| flow | 320x180 | 4 fetches |
+| context, per image | 320x180 | 10 packed reads, 7 of vectors |
+| network, per image and block | 320x180 | 9 fetches |
+| midpoint, per image | 1280x720 | 2 fetches where nothing changed, otherwise 6 to 16 reads |
 
-Upper-bound texture fetches at 1280x720, counted from the shader loops (not
-measured on hardware):
+Millions of texture reads at 1280x720. The bounds are counted from the shader
+loops, for release 184bfa9 as well. The typical figures are the mean of 24
+procedural scenes in motion:
 
-| | mode 0 | mode 1 | mode 2 |
-|-|--------|--------|--------|
-| pyramid | 1.2 M | 1.2 M | 1.2 M |
-| search | 5.1 M | 5.1 M | 5.1 M |
-| refine 1/16 | 1.3 M | 0.7 M | 0.7 M |
-| refine grid | 16.3 M | 9.1 M | 2.3 M |
-| filter | 0.5 M | 0.5 M | 0.1 M |
-| midpoint, per image | 5.5 to 11 M | the same | the same |
+| work | modes 0, 1 | mode 2 | 184bfa9 mode 0 / 1 / 2 |
+|------|------------|--------|------------------------|
+| pyramid, per real frame | 1.6 | 1.6 | 1.2 |
+| search | 0.5 | 0.5 | 5.1 |
+| 1/16 field | 1.7 | 1.7 | 1.3 / 0.7 / 0.7 |
+| motion grid | 4.0 | 0.8 | 16.3 / 9.1 / 2.3 |
+| filter, flow | 1.0 | 0.4 | 0.5 / 0.5 / 0.1 |
+| small objects, typical (worst scene) | 0.3 (2.5) | 0.3 (2.5) | - |
+| motion, bound without objects | 7.2 | 3.5 | 23.2 / 15.4 / 8.2 |
+| motion, typical | 6.1 | 3.3 | |
+| network, per image | 2.0 in mode 0, 1.5 in mode 1 | 1.5 | - |
+| synthesis, per image, typical | 8.4 | 9.0 | 5.5 to 11 |
 
-The search and the 1/16 field read textures of a few kilobytes, which stay
-in cache. DRAM traffic comes mostly from the full-resolution reads: the
-first pyramid level and every synthesized image read both histories (about
-7.4 MB at 720p) and write one image. A 3x interval adds one more synthesis
-(vkfi_second). Every interval ends with one restore copy. Internal passes
-use render passes that start in UNDEFINED and end in SHADER_READ_ONLY with
-external dependencies, so no barriers are recorded between them.
+The search range, the sampling and the size of every field are not smaller
+than before. The savings come from packed luma (four samples per read), from
+least-squares steps instead of trying neighbours, from skipping vectors that
+were tried already, and from a 1/32 search that visits every second
+displacement and then all neighbours of the best instead of all 169. Trying
+all 169 gives no better image: the mean error on the held-out scenes below is
+2.79 then, and 2.77 without (mode 1).
+
+A tile searches for a small object only where its vector fails next to
+scenery that fits: 3% of the 1/16 field on average, 25% in the worst scene.
+
+A 3x interval adds one more network run and synthesis (vkfi_second), and
+every interval ends with one restore copy. Internal passes use render passes
+that start in UNDEFINED and end in SHADER_READ_ONLY with external
+dependencies, so no barriers are recorded between them.
 
 ## Push constants and bindings
 
@@ -115,16 +147,30 @@ vkfi_pass pushes one fragment block of VKFI_PUSH_BYTES (32) for every pass.
 |--------|------|---------|
 | 0 | vec2 | size of the target in texels |
 | 8 | vec2 | output size in pixels |
-| 16 | float | phase of the synthesized image, otherwise 0 |
+| 16 | float | context, network, midpoint: phase of the image, otherwise 0 |
 | 20 | float | mode |
-| 24 | float | pyramid: 1 for the RGB source. refine: coarsest level used. midpoint: 1 for sRGB |
-| 28 | float | refine: finest level used, 0 adds the full-resolution stage |
+| 24 | float | pyramid: 1 for the RGB source. network: residual block 0 or 1. midpoint: 1 for sRGB |
+| 28 | float | propagate: 1 for the motion grid, 0 for the 1/16 field |
 
-One set layout of VKFI_BINDINGS (6) combined image samplers, linear filter
-and edge clamp, serves all passes. Bindings 0 and 1 are the older and newer luma pyramids
-(binding 1 is the source of a pyramid level), 2 and 3 the older and newer
-histories, 4 the coarser or input vector field and 5 the previous
-interval's motion field or, in the filter pass, the 1/16 field.
+One set layout of VKFI_BINDINGS (6) combined image samplers, linear filter,
+nearest mip and edge clamp, serves all passes:
+
+| pass | 0, 1 (older, newer) | 2, 3 (older, newer) | 4 | 5 |
+|------|---------------------|---------------------|---|---|
+| pyramid | 1: history, half or the level above | | | |
+| search | luma | | | motion of the last interval |
+| refine | luma | | coarsest | motion of the last interval |
+| propagate, 1/16 | half | history | rough | any valid image |
+| objects | luma | | coarse | |
+| propagate, motion grid | half | history | coarse | found |
+| filter | | | fine | coarse |
+| flow | | | motion | |
+| context | luma | | field | fine |
+| network | | | state | |
+| midpoint | | history | field | state |
+
+Every read is a textureLod with level 0 or an explicit level, or a
+texelFetch. No pass depends on derivatives.
 
 ## Per frame
 
@@ -151,65 +197,224 @@ carry the fence that recycles command storage. vkfi_capture is the fixed
 
 ## Motion estimation
 
-1. **Search (1/32).** For each texel, every whole-texel displacement within
-   +-6 texels (+-192 output pixels per axis), four axial half-texel
-   shifts and both vectors of the
-   previous interval are matched on 4x4 texel blocks. The older picture is
-   read at -D/2 and the newer at +D/2, so matching is centred on the
-   intermediate time. Costs are zero-mean (fades, flashes and exposure
-   changes cost nothing) and normalised by block contrast, so dark and
-   bright scenes score alike. A parabola adds sub-texel precision.
-2. **Refine (1/16, then the motion grid).** The coarser vectors of the
-   position and its eight neighbours, the previous interval's two vectors
-   and zero compete. Each candidate's cost grows with its distance from the
-   median of the nine coarser vectors, so repeating patterns do not pull
-   single places onto a wrong period. The winner descends level by level
-   with a cross search in steps of one texel of displacement and a
-   parabolic fit.
-3. **Full-resolution snap (motion grid only).** A cross search on the RGB
-   histories, then a whole-pixel descent from the rounded vector and from
-   the best rounded candidate. Here the channel-specific part of the mean
-   difference also counts, which tells a moving colour ramp from a fade.
-   Confidence is the mean distinctness (how much the cost rises one texel
-   away) on the first and last pyramid level, or the distinctness of a
-   near-exact whole-pixel colour match.
-4. **Filter.** A confidence-weighted 3x3 vector median. Tiles that no
-   neighbour supports normally get zero motion. Out-of-bounds addresses
-   do not count as additional support. A strip between two supported
-   motions keeps both. If seven of nine distributed tiles confidently
-   agree on the exact same nonzero translation, that translation can
-   fill holes and serve as an additional candidate on periodic detail. At the picture border a dominant motion agreed
-   by the field is borrowed. Each tile also gets a second layer, the most
-   different vector seen at least twice among its neighbours and a ring
-   whose radius follows the local motion spread. Of the two, the vector
-   closer to the dominant motion is stored as the background.
+1. **Search (1/32).** For each texel, displacements within +-6 texels
+   (+-192 output pixels per axis) are matched on 4x4 texel blocks: a grid of
+   every second texel and zero, then all eight neighbours of the best one and
+   half steps, together with both vectors of the previous interval. The older
+   picture is read at -D/2 and the newer at +D/2, so matching is centred on
+   the intermediate time. Costs are zero-mean (fades, flashes and exposure
+   changes cost little) and normalised by block contrast, so dark and bright
+   scenes score alike.
+2. **Refine (1/16).** The nine coarser vectors around, the previous
+   interval's two, zero and twelve places spread over the picture compete.
+   The winner descends through the 1/16, 1/8 and 1/4 levels. On each level
+   its step comes from a least-squares fit of the block's own gradients,
+   repeated up to twice while the cost falls, instead of from trying
+   neighbours.
+3. **Propagate (1/16, then the motion grid).** Every place tries the
+   vectors around it and the dominant motion on eight spread taps of the
+   1/2 level and keeps the best. This restores motion edges that blocks
+   straddle. On the motion grid one more least-squares step on the 1/2 level
+   gives sub-pixel precision, and the rounded vector replaces it when the full
+   colours match at least as well, so whole-pixel motion stays sharp.
+4. **Objects (1/16).** A small object that moves farther than its own size
+   leaves no trace in the coarse levels. A tile whose vector fits badly, next
+   to scenery that fits well, takes the 4x4 samples of the 1/4 level that the
+   scenery explains worst, weighs each by how badly it does, and looks for them
+   in the older picture: every place within +-88x48 pixels around the
+   scenery's motion. The three best places are refined to half a sample and
+   compared over 8x8 samples. The winner has to beat the others clearly, and
+   the scenery must not explain the place it came from: an object has left
+   it, a similar piece of scenery has not. The vector is offered to the tiles
+   where the object is halfway through the interval. At a cut, when most of
+   the picture fits nothing, no tile searches.
+5. **Filter.** Confident vectors of the neighbours and of two rings, whose
+   radius follows the local motion spread, are sorted into the tile's own
+   motion and up to three others. The tile's own motion is followed along the
+   slope of the 1/16 field, so zoom and rotation count as one motion. A tile
+   that no neighbour supports gets zero motion, and at the picture border a
+   dominant motion agreed by the field is borrowed. The best supported
+   different motion becomes the second layer. Of the two, the vector closer
+   to the dominant motion is stored as the background.
+6. **Flow (1/4).** Layers of the four nearest tiles are matched up by vector,
+   not by slot, and blended where they agree, so vectors change smoothly
+   across tiles and jump at motion edges.
 
 Vectors are kept for the next pair (temporal candidates), so sustained pans
 beyond the search window keep being tracked. An unpaired capture clears them.
 
+## Network
+
+A small convolutional network, trained from random numbers on procedural
+scenes (see Training), replaces the hand-written occlusion rules. It cannot
+invent colours: every output pixel is a mix of up to four warped samples and
+the nearer real frame, plus bounded interpolation detail.
+
+| layer | shader | shape | parameters |
+|-------|--------|-------|------------|
+| encode | frame_context | 1x1, 36 features to 16, leaky ReLU | 592 |
+| reduce | frame_context | 1x1, 16 to a state of 4 | 68 |
+| block 1 | frame_network | 3x3, 4 to 16, leaky ReLU, 1x1 to 4, added to the state | 660 |
+| block 2 | frame_network | the same with dilation 2, mode 0 only | 660 |
+| join | frame_midpoint | 1x1, 16 features of the pixel and the state to 8, leaky ReLU | 168 |
+| decide | frame_midpoint | 1x1, those 8 to 4 decisions | 36 |
+
+2184 parameters in all. The leaky ReLU has a slope of 0.1 below zero. The
+first four layers run at 1/4 resolution, the state is read bilinearly, and the
+last two are a perceptron per output pixel, which runs only where a place has
+two motions.
+
+* **Features at 1/4 resolution** compare 2x2 luma samples of the older and the
+  newer picture along the vectors: whether each layer's two samples agree,
+  whether the foreground's motion explains a background sample (then the
+  foreground hides it) or the background's motion a foreground sample (then
+  there is no object), contrast, still difference, distance and direction
+  between the layers, the picture border, the phase, how well the tile
+  matched, which layer it and four tiles around it support and how sure the
+  picture is as a whole.
+* **Features of the pixel** are the same comparisons on its own colours.
+* **Decisions** are the share of the foreground, a lean of each layer towards
+  one real frame, and the share of the nearer real frame. The third state
+  channel scales the detail, and the fourth is the share of the nearer real
+  frame where there is one motion whose samples disagree. All are clamped.
+
+Multiply-adds per output pixel:
+
+| mode | encoder | blocks | perceptron, only where it runs | at most | typical |
+|------|---------|--------|--------------------------------|---------|---------|
+| 0 | 40 | 80 | 192 | 312 | 165 |
+| 1 | 40 | 40 | 192 | 272 | 125 |
+| 2 | 40 | 40 | 192 | 272 | 150 |
+
+In the scenes counted above 23% of the pixels have two motions (36% in mode
+2, whose tiles are larger). The others are unchanged or have one.
+
+Weights are literals in the shaders and every intermediate value is a vector
+in a register. No stage has a local array, an indexed vector or a shared
+buffer, so none needs scratch memory: compiled for a Maxwell GPU (Mesa's NAK,
+the architecture of the Nintendo Switch) all ten stages in both precisions
+report 0 bytes. In half precision the features stay within +-1.5, no sum in
+the network can exceed 23,500 with the weights shipped here and no denominator
+in any stage is below 0.0016, so nothing overflows or depends on subnormal
+numbers.
+
 ## Phases and occlusion
 
 For phase f, frame_midpoint reads the older frame at p - f*v and the newer
-one at p + (1-f)*v and mixes them by f.
+one at p + (1-f)*v for the background and the foreground vector.
 
 * Pixels whose largest channel difference between the real frames is at most
   two 8-bit steps are the newer frame, byte for byte, in both precisions
-  (still areas, overlays, dithering). On sRGB targets this comparison
-  uses encoded values.
-* The background vector is used when its two samples agree clearly better
-  than the unwarped pair. Vectors are blended bilinearly between tiles only
-  where they agree within half a pixel.
-* Otherwise the foreground vector is tried. An exact match is used. Next come
-  the occlusion claims: if the foreground vector explains the background's
-  newer sample, the background is being covered and the older sample is
-  shown alone, and the reverse where it is being uncovered. Then, for the
-  tile's own foreground, a match that is only better than unwarped. A
-  neighbouring tile's vector can serve as the foreground but must match
-  almost exactly.
-* A vector that carries one endpoint out of the picture uses the other one.
-* Anything left blends towards the real frames as before. At phase 1/2,
-  small changes mix both, while high-contrast edges keep the newer sample.
-  Other phases keep the nearer frame.
+  (still areas, overlays, dithering). On sRGB targets this comparison uses
+  encoded values.
+* Where a place has one motion, its two samples are mixed by f. This is most
+  of a picture. If they disagree, the network says how far to fall back to
+  the nearer real frame (at phase 1/2 the newer), because nothing matches
+  there or the scene was cut.
+* Where a place has two, the network decides per pixel: the share of each
+  layer, for each layer how far to lean towards one real frame because the
+  other one hides the surface, and the fallback. Without a lean both frames
+  count by phase, a full lean is one frame alone.
+* A sample outside the picture never counts while its partner is inside, so
+  the strip that a pan uncovers comes from the frame that shows it.
+* Reading between pixels blurs. The detail that a Catmull-Rom kernel keeps
+  is added back from the sample that counts most, scaled by the network.
+  On whole-pixel motion there is nothing to add and nothing is read.
+* Alpha is the newer frame's.
+
+## Training
+
+tools/train_cnn.c is the complete training code: C11, OpenMP, no other
+dependency. It makes its own data, runs the real motion passes on it
+(tools/motion.h repeats the shaders step by step, and test-gpu compares the
+two), trains with hand-written gradients and exports the weights.
+
+    cc -O3 -march=native -ffast-math -fopenmp tools/train_cnn.c -o train_cnn -lm
+    ./train_cnn
+
+or `cmake -S . -B build -DVKFI_TRAINER=ON` and `build/train-cnn`, both run
+in the repository. On Apple silicon with Homebrew's libomp:
+
+    clang -O3 -ffast-math -Xpreprocessor -fopenmp tools/train_cnn.c -o train_cnn \
+        -I$(brew --prefix libomp)/include -L$(brew --prefix libomp)/lib -lomp
+
+Without the OpenMP options it runs on one core.
+
+The pairs are stacks of up to seven layers with exact motion: a background
+under pans of 0.6 to 130 pixels, zoom, roll, shear or perspective, up to four
+objects (most 20 to 64 pixels wide, a third of those move by about their own
+size or more), overlays, exposure ramps, soft shadows, grain, dark and hazy
+palettes, anti-aliased or point sampled. The 36 textures are facades,
+broadband surfaces, stripes and fences, bricks, foliage, paving, smooth
+shading, panels and grain. One pair in ten is a cut or a turn beyond the
+search range. Nothing is shared with test_gpu.c.
+
+The loss is the mean Charbonnier error of the changed pixels against the
+exact picture at phase 1/3, 1/2 or 2/3. Pixels that occlusion decides count
+three times: they are few, but they are the edges of everything that moves.
+Adam, 32 crops of 128x128 pixels per step, a peak rate of 3e-3 with warm-up
+and a cosine to zero, weight decay 1e-4. The default 12000 steps took about
+an hour on four x86 cores that also had other work. The same build, options
+and seed give the same weights, whatever the number of threads.
+
+Error on 96 held-out scenes per mode, whose 12 textures (mazes, weaves,
+shards) are not used in training, with the network and with the fixed
+rules of 184bfa9 on the same vectors:
+
+| mode | | error | PSNR | hidden | objects | zoom, roll | gradient | stuck | cuts |
+|------|-|-------|------|--------|---------|------------|----------|-------|------|
+| 0 | network | 2.78 | 31.2 dB | 8.21 | 5.00 | 2.91 | 94% | 0.8% | 0.33 |
+| 0 | 184bfa9 rules | 4.74 | 28.1 dB | 11.18 | 9.21 | 4.68 | 92% | 3.6% | 4.24 |
+| 1 | network | 2.77 | 31.2 dB | 8.24 | 4.97 | 2.91 | 94% | 0.8% | 0.59 |
+| 1 | 184bfa9 rules | 4.74 | 28.1 dB | 11.18 | 9.21 | 4.68 | 92% | 3.6% | 4.24 |
+| 2 | network | 2.84 | 31.1 dB | 7.62 | 5.70 | 3.10 | 93% | 0.9% | 0.50 |
+| 2 | 184bfa9 rules | 5.11 | 27.6 dB | 10.70 | 11.23 | 5.53 | 94% | 4.3% | 3.88 |
+
+Errors are means over the changed pixels in 8-bit steps, PSNR is over the whole
+picture. "Hidden" are pixels whose surface one real frame does not show,
+"stuck" is the share of moving pixels left at the newer frame.
+
+### Recorded footage
+
+The weights are a starting point for your own material. Record 60 fps
+gameplay without frame generation, convert it to raw RGB with sides that are
+multiples of 4, and continue from the shipped weights with a lower rate:
+
+    ffmpeg -i play.mp4 -vf scale=1280:720 -pix_fmt rgb24 -f rawvideo play.rgb
+    ./train_cnn --from tools/weights.txt --steps 6000 --rate 5e-4 \
+                --clip play.rgb:1280x720
+
+Every second frame pairs up for 30 to 60 fps (phase 1/2) and every third for
+20 to 60 fps (phases 1/3 and 2/3), and the frames between are the answers.
+`--clip` can be repeated. Repeated frames and cuts are skipped, and the last
+tenth of every clip is never trained on: it is measured at the end, with and
+without the network. A quarter of the pairs stay procedural (`--procedural`
+sets the share) so that rare motions are not forgotten. Use footage without
+HUD, or crop it, unless the game composites its HUD after interpolation. A
+pair of 1280x720 takes 21 MB, so the default pool needs about 6.5 GB. A
+smaller `--pool` or `scale=640:360` needs less.
+
+| option | default | meaning |
+|--------|---------|---------|
+| --from FILE | random numbers | weights to start from |
+| --to FILE | tools/weights.txt | where the weights go, `-` for nowhere |
+| --shaders DIR | . | folder of the three shaders to update, `-` for none |
+| --steps N | 12000 | training steps of 32 crops of 128x128 pixels, 0 only measures |
+| --rate R | 3e-3 | peak learning rate |
+| --clip FILE:WxH | none | raw RGB24 footage at 60 fps, 100 frames or more |
+| --procedural P | 1, 0.25 with clips | share of procedural pairs |
+| --pool N, --fresh N | 384, 1 | pairs kept in memory, new ones per step |
+| --seed N | 1 | another run |
+| --evaluate N | 96 | pairs per mode and table at the end |
+
+### Weight format
+
+tools/weights.txt lists every layer: a name, its outputs, inputs, taps and
+dilation, then the weights as decimal values of binary16 numbers. The same
+numbers are written into the shaders between `BEGIN WEIGHTS` and `END WEIGHTS`
+as constants in multiply-add chains. Another trainer, such as a PyTorch
+port on Apple hardware, only has to write this file:
+`./train_cnn --from my.txt --steps 0` measures it and updates the shaders.
 
 ## Timing
 
@@ -232,6 +437,13 @@ every present of the stream, including the first image after the previous
 real frame. When the real rate already fills the display, bypass the
 module and present normally.
 
+The delay belongs between images that the display really shows. A present
+call returns before the GPU has finished the image, so a fixed deadline
+counted from the call can expire before the intermediate image is visible;
+the real frame then lands in the same refresh and replaces it. If the platform
+reports the time an image was shown, count from that. Otherwise count from
+the end of its GPU work.
+
 ## Limits
 
 * The coarse search window is +-192 output pixels of frame-to-frame motion
@@ -239,13 +451,19 @@ module and present normally.
   been seen, through the previous interval's vectors. A first pair beyond
   the window, an unannounced cut and unrelated pictures show the real
   frames instead.
+* Small objects are followed up to 88x48 pixels per interval relative to the
+  scenery. Flat ones without any detail, and ones that repeat like a pattern,
+  can be missed and then fade over instead of moving.
 * Each tile carries two motion layers. Three or more overlapping motions,
   transparency, particles and reflections that move against their surface
   fall back towards the real frames.
-* A thin line moving across a perfectly flat area leaves pixels identical in
-  both real frames, and those pass through unchanged. Composite HUDs after
-  interpolation rather than relying on this.
-* Strongly periodic patterns can still pick a wrong period in small areas.
+* Pixels that are identical in both real frames pass through unchanged, which
+  keeps overlays exact. A thin line that moves across a flat area, or a small
+  object that jumps over a perfectly still background by more than its size,
+  leaves such pixels in between and is not drawn there. Composite HUDs after
+  interpolation rather than relying on the exact copy.
+* Strongly periodic patterns can still pick a wrong period: in small areas
+  next to other detail, and everywhere if a picture holds nothing else.
 * Frame generation adds presentation latency. It does not increase
   simulation frequency or change the display refresh rate.
 
@@ -267,13 +485,22 @@ every image with the known intermediate picture:
 * a card crossing a static background (body, trailing edge, leading edge,
   fixed overlay and distant background byte exact);
 * a sprite chased by a panning camera;
-* the striped host chart, isolated border outliers and adjacent support.
+* the striped host chart, isolated border outliers and adjacent support;
+* zoom and roll, with a check for seams at tile borders;
+* objects of 24 to 48 pixels that move up to twice their size over a panning
+  background, body and surroundings;
+* an exposure ramp during a pan;
+* pans by an odd number of pixels, where every sample falls between pixels:
+  gradient kept against a bilinear warp with exact vectors, and overshoot.
 
+The FP32 run also repeats every stage with the CPU copy that the trainer uses,
+from the same input, and compares vectors and image. The mixed run builds
+every image a second time with the FP32 shaders and compares the two.
 A second drift check uses an sRGB output in mode 0 or the selected mode.
 
 It also reports how many moving pixels are left showing the newer frame.
-Set VKFI_TEST_DEBUG=motion (or fine, coarse, coarsest) to print error maps
-and vector fields, and VKFI_TEST_MODE to run one mode.
+Set VKFI_TEST_DEBUG=motion (or flow, fine, found, coarse, rough, coarsest) to
+print error maps and vector fields, and VKFI_TEST_MODE to run one mode.
 
 ## Backends and license
 
@@ -282,4 +509,5 @@ command translation layer can route those operations to another GPU API.
 The application supplies the backend and shader conversion tools. This
 repository contains no platform SDK, game assets or runtime binaries.
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE), including the network weights, which
+come from tools/train_cnn.c alone.

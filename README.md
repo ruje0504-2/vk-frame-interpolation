@@ -1,12 +1,20 @@
 # vk-frame-interpolation
 
-GPU frame interpolation for Vulkan: a C11 header (vkfi.h) and five GLSL
-fragment shaders. frame_pyramid builds the luma pyramid, and frame_search,
-frame_refine and frame_filter estimate coarse-to-fine motion with occlusion
-layers. frame_midpoint synthesizes 2x and 3x intermediate images. There is
-no CPU pixel processing or runtime DLL. Three modes scale the cost from
-quality to Nintendo Switch-class performance, and every shader also has an
-optional mixed-precision (FP16) build.
+GPU frame interpolation for Vulkan: a C11 header (vkfi.h) and ten GLSL
+fragment shaders. Coarse-to-fine motion estimation with occlusion layers
+feeds a small convolutional network that decides, for every pixel, which
+motion layer is visible, which real frame shows it and how much detail to
+restore. It builds 2x (30 to 60) and 3x (20 to 60) intermediate images.
+There is no CPU pixel processing, runtime DLL or proprietary model. Three
+modes scale the cost from quality to Nintendo Switch-class performance, and
+every shader also has an optional mixed-precision (FP16) build.
+
+| stage | shader | resolution |
+|-------|--------|------------|
+| luma pyramid | frame_pyramid | 1/2 .. 1/32 |
+| motion | frame_search, frame_refine, frame_propagate, frame_objects, frame_filter, frame_flow | 1/32 .. 1/4 |
+| network | frame_context, frame_network | 1/4 |
+| synthesis | frame_midpoint | full |
 
 ## Build
 
@@ -19,6 +27,24 @@ Requires Vulkan 1.2 headers, CMake 3.20+, glslangValidator and spirv-val.
 The GPU tests run on any Vulkan 1.2 device, including a software rasterizer
 such as lavapipe, and are skipped when none exists.
 
-See [integration](INTEGRATION.md) for resources, modes, phases, timing and limitations.
+See [integration](INTEGRATION.md) for resources, modes, phases, timing, cost
+and limitations.
+
+## Network weights
+
+The network has 2184 parameters. tools/train_cnn.c trains it from random
+numbers on procedural scenes with exact motion, so nothing in it comes from
+another interpolator. On held-out scenes, with the same motion vectors, the
+error of the changed pixels is 2.77 of 255 steps instead of 4.74 with the fixed
+rules it replaces, and the PSNR 31.2 dB instead of 28.1 dB (mode 1). Train it
+again, or continue on your own recordings:
+
+    cc -O3 -march=native -ffast-math -fopenmp tools/train_cnn.c -o train_cnn -lm
+    ./train_cnn                                      # from scratch
+    ./train_cnn --from tools/weights.txt --steps 6000 --rate 5e-4 \
+                --clip play.rgb:1280x720             # continue on 60 fps footage
+
+[Training](INTEGRATION.md#training) describes both, the weight format and
+the measured effect.
 
 [MIT License](LICENSE)
