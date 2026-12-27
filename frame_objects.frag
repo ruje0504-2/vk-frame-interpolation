@@ -144,8 +144,10 @@ VALUE wider(vec2 at,vec2 v,vec2 D,vec2 E) {
         vec2 quad=at+vec2(2*(i&3),2*(i>>2))-2.5; // its middle
         if(outside(quad,0.5) || outside(quad-v,0.5) || outside(quad-v-D,0.5) || outside(quad-E,0.5))continue;
         // The energy of a low-contrast patch can be subnormal in FP16.
-        vec4 w=abs(vec4(OLDER(quad-0.5-v))-vec4(NEWER(quad-0.5)));
-        sum+=dot(w,abs(vec4(OLDER(quad-0.5-v-D))-vec4(NEWER(quad-0.5-E))));
+        vec4 currentQuad=vec4(NEWER(quad-0.5));
+        vec4 w=abs(vec4(OLDER(quad-0.5-v))-currentQuad);
+        vec4 other=E==vec2(0)?currentQuad:vec4(NEWER(quad-0.5-E));
+        sum+=dot(w,abs(vec4(OLDER(quad-0.5-v-D))-other));
         all+=dot(w,w);
     }
     return all>0.0?VALUE(min(sum/all,1000.0)):NONE;
@@ -164,12 +166,19 @@ const VALUE FAIR=VALUE(0.8);
 vec2 at0,at1,at2;
 VALUE3 score;
 void enter(vec2 at,VALUE e) {
-    bvec3 near=bvec3(all(lessThan(abs(at-at0),vec2(1.3))),all(lessThan(abs(at-at1),vec2(1.3))),all(lessThan(abs(at-at2),vec2(1.3))));
-    near=bvec3(uvec3(near)&uvec3(lessThan(score,VALUE3(FAIR))));
-    int k=near.x?0:near.y?1:near.z?2:score.x>=max(score.y,score.z)?0:score.y>=score.z?1:2;
-    if(k==0) { if(e<score.x) { score.x=e; at0=at; } }
-    else if(k==1) { if(e<score.y) { score.y=e; at1=at; } }
-    else if(e<score.z) { score.z=e; at2=at; }
+    // Preserve first-neighbour and worst-slot tie order without serial
+    // branches through each of the three slots.
+    vec3 dx=abs(vec3(at.x)-vec3(at0.x,at1.x,at2.x));
+    vec3 dy=abs(vec3(at.y)-vec3(at0.y,at1.y,at2.y));
+    bvec3 near=bvec3(uvec3(lessThan(max(dx,dy),vec3(1.3)))&uvec3(lessThan(score,VALUE3(FAIR))));
+    bvec3 worst=greaterThanEqual(score,max(score.yzx,score.zxy));
+    uvec3 hit=any(near)?uvec3(near):uvec3(worst);
+    hit&=uvec3(1,1-hit.x,1-max(hit.x,hit.y));
+    bvec3 take=bvec3(hit&uvec3(lessThan(VALUE3(e),score)));
+    score=mix(score,VALUE3(e),take);
+    at0=mix(at0,at,bvec2(take.x));
+    at1=mix(at1,at,bvec2(take.y));
+    at2=mix(at2,at,bvec2(take.z));
 }
 
 void main() {
@@ -180,7 +189,7 @@ void main() {
     // Where most of 16 places spread over the picture are unsure of their
     // vectors there is no scenery: a cut or chaos.
     float sure=0.0;
-    for(int i=0;i<16;i++)sure+=clamp((texelFetch(field,(2*ivec2(i&3,i>>2)+1)*size/8,0).z-0.3)*2.25,0.0,1.0);
+    for(int i=0;i<16 && sure<4.0;i++)sure+=clamp((texelFetch(field,(2*ivec2(i&3,i>>2)+1)*size/8,0).z-0.3)*2.25,0.0,1.0);
     if(sure<4.0)return;
     // The scenery here: the best explained vector on two rings around the
     // tile.
@@ -235,6 +244,11 @@ void main() {
         if(row.y<1.5 || row.y>level.y-1.5)continue;
         VALUE2 last=VALUE2(NONE);
         for(int i=0;i<6;i++) {
+            // No score outside the picture can be accepted. The last two
+            // columns must still be produced if the next group needs them.
+            float first=from.x+float(8*i-25);
+            if(first>level.x-1.5)break;
+            if(from.x+float(8*i-16)<1.5)continue;
             vec2 at=row+vec2(8*i,0)-1.5;
             VALUE2 c0=halves(at), c1=halves(at+vec2(1,0)), c2=halves(at+vec2(2,0)), c3=halves(at+vec2(3,0));
             VALUE2 c4=halves(at+vec2(4,0)), c5=halves(at+vec2(5,0)), c6=halves(at+vec2(6,0)), c7=halves(at+vec2(7,0));
@@ -242,11 +256,22 @@ void main() {
             VALUE4 e0=VALUE4(last,c0.x,c1.x)+VALUE4(c0.y,c1.y,c2.y,c3.y);
             VALUE4 e1=VALUE4(c2.x,c3.x,c4.x,c5.x)+VALUE4(c4.y,c5.y,c6.y,c7.y);
             last=VALUE2(c6.x,c7.x);
+            // Distance penalties and border exclusions cannot improve
+            // a score. Carry the last two left halves even on a rejection.
+            VALUE worst=max(score.x,max(score.y,score.z));
+            if(min(least(e0),least(e1))>=worst)continue;
             e0=place(e0,x0,float(y),from.x); e1=place(e1,x1,float(y),from.x);
-            if(min(least(e0),least(e1))>=max(score.x,max(score.y,score.z)))continue;
-            for(int k=0;k<8;k++) {
-                enter(-vec2(8*i-25+k,y),e0.x);
-                e0=VALUE4(e0.yzw,e1.x); e1=e1.yzwx;
+            // Scores only decrease. Visit possible improvements in their
+            // original order without comparing all eight to all three slots.
+            VALUE4 bound=VALUE4(worst);
+            uvec4 mask=uvec4(lessThan(e0,bound))+16u*uvec4(lessThan(e1,bound));
+            uint live=mask.x+2u*mask.y+4u*mask.z+8u*mask.w;
+            while(live!=0u) {
+                int k=findLSB(live);
+                VALUE4 four=k<4?e0:e1;
+                VALUE2 two=(k&2)==0?four.xy:four.zw;
+                enter(-vec2(8*i-25+k,y),(k&1)==0?two.x:two.y);
+                live&=live-1u;
             }
         }
     }
@@ -282,7 +307,7 @@ void main() {
         VALUE e=cost(D+move);
         if(e>=best)break;
         D+=move; best=e;
-        move=solve()*cell;
+        if(i<2)move=solve()*cell;
     }
     found=vec4(D,here-0.5*D-gl_FragCoord.xy*cfg.extent/vec2(size));
 }

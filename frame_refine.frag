@@ -169,7 +169,8 @@ void main() {
         if(fresh) { e=c; kept=VALUE(0.0); }
         if(!go)continue;
         D=v; e=c; kept=share;
-        move=solve()*cfg.extent/vec2(textureSize(previous,lod));
+        // The next level starts from D and discards the last step.
+        if(i%3!=2)move=solve()*cfg.extent/vec2(textureSize(previous,lod));
     }
     motion=vec4(D,float(kept),float(min(e,VALUE(4.0))));
 }

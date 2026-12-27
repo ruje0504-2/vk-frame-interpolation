@@ -102,13 +102,14 @@ then three or four passes per intermediate image:
 | propagate, 1/16 | 80x45 | up to 10 candidates, 16 reads each, 18 fetches |
 | objects | 80x45 | 1 fetch, and about 2,900 packed reads for a tile that searches |
 | propagate, motion grid | 160x90 (mode 2: 80x45) | up to 5 candidates (mode 2: 2), an object, two least-squares steps, 16 to 32 reads each, up to 20 colour reads, 63 to 66 fetches |
-| filter | 160x90 (mode 2: 80x45) | 52 fetches |
+| filter | 160x90 (mode 2: 80x45) | up to 43 fetches |
 | flow | 320x180 | 4 fetches |
 | context, per image | 320x180 | 10 packed reads, 7 of vectors |
 | network, per image and block | 320x180 | 9 fetches |
 | midpoint, per image | 1280x720 | 2 fetches where nothing changed, otherwise 6 to 16 reads |
 
-Millions of texture reads at 1280x720. The bounds are counted from the shader
+Historical estimates before the filter reused nine samples, in millions of
+texture reads at 1280x720. The bounds are counted from the shader
 loops, for release 184bfa9 as well. The typical figures are the mean of 24
 procedural scenes in motion:
 

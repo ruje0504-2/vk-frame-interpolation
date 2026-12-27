@@ -72,15 +72,17 @@ void main() {
     // candidate where fine detail repeats. Do not extrapolate an arbitrary
     // median into independent motion.
 #define SPREAD(x,y) texelFetch(fine,ivec2(vec2(x,y)/6.0*vec2(size)),0)
-    vec2 global=median3(median3(SPREAD(1,1).xy,SPREAD(3,1).xy,SPREAD(5,1).xy),
-                        median3(SPREAD(1,3).xy,SPREAD(3,3).xy,SPREAD(5,3).xy),
-                        median3(SPREAD(1,5).xy,SPREAD(3,5).xy,SPREAD(5,5).xy));
+    // The confidence vote and the camera estimate use the same nine taps.
+    vec3 m0=SPREAD(1,1).xyz,m1=SPREAD(3,1).xyz,m2=SPREAD(5,1).xyz;
+    vec3 m3=SPREAD(1,3).xyz,m4=SPREAD(3,3).xyz,m5=SPREAD(5,3).xyz;
+    vec3 m6=SPREAD(1,5).xyz,m7=SPREAD(3,5).xyz,m8=SPREAD(5,5).xyz;
+    vec2 global=median3(median3(m0.xy,m1.xy,m2.xy),median3(m3.xy,m4.xy,m5.xy),median3(m6.xy,m7.xy,m8.xy));
     int agree=0, exact=0;
-    for(int i=0;i<9;i++) {
-        vec4 m=SPREAD(i%3*2+1,i/3*2+1);
-        agree+=int(distance(m.xy,global)<=max(SAME,0.03*length(global)) && confidence(m.z)>0.25);
-        exact+=int(m.xy==global && m.z>=0.5);
-    }
+    float tolerance=max(SAME,0.03*length(global));
+#define COUNT(m) agree+=int(distance(m.xy,global)<=tolerance && confidence(m.z)>0.25); \
+                 exact+=int(m.xy==global && m.z>=0.5);
+    COUNT(m0) COUNT(m1) COUNT(m2) COUNT(m3) COUNT(m4) COUNT(m5) COUNT(m6) COUNT(m7) COUNT(m8)
+#undef COUNT
     bool pan=exact>=7 && global!=vec2(0) && all(greaterThanEqual(size,ivec2(3)));
 
     // The strip only one frame shows is up to half the motion difference

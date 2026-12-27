@@ -16,7 +16,11 @@
 #include "tools/network.h"
 
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x); exit(1); } } while(0)
+#ifdef VKFI_BENCH
+enum { W=1280, H=720, BYTES=W*H*4 };
+#else
 enum { W=640, H=360, BYTES=W*H*4 };
+#endif
 static VkFormat format=VK_FORMAT_R8G8B8A8_UNORM;
 static const VkImageLayout final=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
@@ -1220,14 +1224,25 @@ static void teardown(void) {
     vkFreeMemory(device,output.memory,NULL);
 }
 
+#ifdef VKFI_BENCH
+#include "tools/bench_fg.h"
+#endif
+
 int main(int argc,char **argv) {
+#ifdef VKFI_BENCH
+    CHECK(argc==3);
+    mixed=!getenv("VKFI_BENCH_FP32");
+#else
     mixed=argc==3 && !strcmp(argv[2],"--mixed");
+#endif
     VkfiResources invalid;
     VkfiCreateInfo small={.extent={30,30}};
     CHECK(vkfi_create(&small,&invalid)==VK_ERROR_INITIALIZATION_FAILED && !invalid.device);
     small.extent=(VkExtent2D){1280,0};
     CHECK(vkfi_create(&small,&invalid)==VK_ERROR_INITIALIZATION_FAILED && !invalid.device);
+#ifndef VKFI_BENCH
     CHECK(argc==2 || mixed);
+#endif
     const VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_2};
     const VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
     VkInstance instance;
@@ -1280,6 +1295,9 @@ int main(int argc,char **argv) {
     CHECK(vkAllocateCommandBuffers(device,&ci,&cmd)==VK_SUCCESS);
     const char *directory=argv[1];
     shaders=load_shaders(directory,mixed?"_mixed":"");
+#ifdef VKFI_BENCH
+    benchmark(argv[2],families[family].timestampValidBits);
+#else
     if(mixed)reference_shaders=load_shaders(directory,"");
     /* VKFI_TEST_MODE=n runs a single mode while tuning. */
     const char *single=getenv("VKFI_TEST_MODE");
@@ -1310,6 +1328,7 @@ int main(int argc,char **argv) {
         now_us+=200000;
     }
     teardown();
+#endif
     destroy_shaders(&shaders);
     if(mixed)destroy_shaders(&reference_shaders);
     vkDestroyCommandPool(device,pool,NULL);
@@ -1318,8 +1337,10 @@ int main(int argc,char **argv) {
     vkFreeMemory(device,memory,NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(instance,NULL);
+#ifndef VKFI_BENCH
     puts("GPU interpolation passed large-pan, sharp-detail, low-contrast, sustained, drift, thirds, "
          "out-of-range, cut, occlusion, overlay, still, chart, zoom, roll, small object, exposure, half-pixel, "
          "edge support, sRGB drift and build parity checks");
+#endif
     return 0;
 }
