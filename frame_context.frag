@@ -29,8 +29,13 @@ layout(location=0) out vec4 state;
 
 const VALUE4 ONE=VALUE4(1.0);
 vec2 corner;
-#define OLDER(p) VALUE4(textureLod(previous,(p)/cfg.extent-corner,0.0))
-#define NEWER(p) VALUE4(textureLod(current,(p)/cfg.extent-corner,0.0))
+VALUE4 edgeQuad(VALUE4 q,vec2 at) {
+    if(at.x<0.5)q.yw=mix(q.xz,q.yw,VALUE(max(at.x+0.5,0.0)));
+    if(at.y<0.5)q.zw=mix(q.xy,q.zw,VALUE(max(at.y+0.5,0.0)));
+    return q;
+}
+#define OLDER(p) edgeQuad(VALUE4(textureLod(previous,(p)/cfg.extent-corner,0.0)),(p)*levelScale-0.5)
+#define NEWER(p) edgeQuad(VALUE4(textureLod(current,(p)/cfg.extent-corner,0.0)),(p)*levelScale-0.5)
 VALUE bound(VALUE v) { return clamp(v,VALUE(-1.5),VALUE(1.5)); }
 VALUE mismatch(VALUE4 a,VALUE4 b) {
     VALUE spread=dot(abs(a)+abs(b),ONE);
@@ -53,7 +58,9 @@ float alike(vec2 a,vec2 b) { a-=b; return clamp(1.333-0.0833*dot(a,a),0.0,1.0); 
 
 void main() {
     corner=0.5/vec2(textureSize(previous,0));
-    vec2 uv=gl_FragCoord.xy/cfg.target, p=uv*cfg.extent;
+    vec2 levelScale=cfg.target/cfg.extent;
+    vec2 uv=gl_FragCoord.xy/cfg.target;
+    precise vec2 p=gl_FragCoord.xy*cfg.extent/cfg.target;
     vec4 v=texelFetch(flow,ivec2(gl_FragCoord.xy),0);
     float f=cfg.phase, g=1.0-f;
     vec2 a=p-f*v.xy, b=p+g*v.xy, c=p-f*v.zw, d=p+g*v.zw;
@@ -86,15 +93,17 @@ void main() {
     // that the background vector crosses no tile could be matched, so ask at
     // the nearest place where that worked. A tile is read at its centre:
     // vectors of different layers must not be blended.
-    vec2 grid=vec2(textureSize(fine,0)), step_=grid/cfg.extent, cell=1.0/grid;
-    vec2 rim=min(0.5*abs(v.xy)+24.0,0.5*cfg.extent), at=clamp(p,rim,cfg.extent-rim)*step_;
+    vec2 grid=vec2(textureSize(fine,0));
+    vec2 rim=min(0.5*abs(v.xy)+24.0,0.5*cfg.extent), at=clamp(p,rim,cfg.extent-rim);
     vec3 votes=vec3(0);
 #define VOTE(dx,dy) { \
-        vec4 n=textureLod(fine,(floor(at+vec2(dx,dy)*step_)+0.5)*cell,0.0); \
+        precise vec2 cell=(at+vec2(dx,dy))*grid/cfg.extent; \
+        vec4 n=texelFetch(fine,ivec2(clamp(floor(cell),vec2(0),grid-1.0)),0); \
         vec2 with=vec2(alike(n.xy,v.xy),alike(n.xy,v.zw)); \
         votes+=certain(n.z)*vec3(with,1.0-max(with.x,with.y)); }
     VOTE(24,8) VOTE(-8,24) VOTE(-24,-8) VOTE(8,-24)
-    vec4 own=texelFetch(fine,ivec2(uv*grid),0);
+    precise vec2 localCell=gl_FragCoord.xy*grid/cfg.target;
+    vec4 own=texelFetch(fine,ivec2(localCell),0);
     VALUE4 e6=VALUE4(0.25*votes,certain(own.z)*(alike(own.xy,v.zw)-alike(own.xy,v.xy)));
     VALUE4 e7=VALUE4(covered(min(e0.y,e0.w),e1.yw),hidden);
     VALUE4 e8=VALUE4(min(gd.x,gd.y),min(mismatch(a1,da),mismatch(b1,db)),hidden1);

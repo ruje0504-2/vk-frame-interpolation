@@ -45,6 +45,20 @@ VALUE4 A0,A1,A2,A3,B0,B1,B2,B3;
 VALUE4 mx,my;
 float n; vec3 mean; vec3 square; vec2 slope;
 
+// A negative first tap can still have a valid neighbour in the
+// packed read. Restore its weight without fetching another texel.
+void clampFirst(vec2 at,inout VALUE4 a,inout VALUE4 right,inout VALUE4 below) {
+    if(at.x<0.5) {
+        VALUE t=VALUE(max(at.x+0.5,0.0));
+        a.yw=mix(a.xz,a.yw,t);
+        below.yw=mix(below.xz,below.yw,t);
+    }
+    if(at.y<0.5) {
+        VALUE t=VALUE(max(at.y+0.5,0.0));
+        a.zw=mix(a.xy,a.zw,t);
+        right.zw=mix(right.xy,right.zw,t);
+    }
+}
 VALUE4 inside(float c,float h,float size) {
     vec4 low=c-abs(h)+TAPS, high=c+abs(h)+TAPS;
     return VALUE4(greaterThan(low,vec4(0.499)))*VALUE4(lessThan(high,vec4(size-0.499)));
@@ -61,6 +75,10 @@ VALUE cost(vec2 D) {
     A2=VALUE4(textureLod(previous,a+vec2(0.0,two.y),0.0)); A3=VALUE4(textureLod(previous,a+two,0.0));
     B0=VALUE4(textureLod(current,b,0.0)); B1=VALUE4(textureLod(current,b+vec2(two.x,0.0),0.0));
     B2=VALUE4(textureLod(current,b+vec2(0.0,two.y),0.0)); B3=VALUE4(textureLod(current,b+two,0.0));
+    if(any(lessThan(centre-abs(h),vec2(2.0)))) {
+        clampFirst(centre-h-1.5,A0,A1,A2);
+        clampFirst(centre+h-1.5,B0,B1,B2);
+    }
     VALUE4 w0=mx.xyxy*my.xxyy, w1=mx.zwzw*my.xxyy, w2=mx.xyxy*my.zzww, w3=mx.zwzw*my.zzww;
     VALUE r=VALUE(1.0)/count;
     VALUE ma=(dot(w0,A0)+dot(w1,A1)+dot(w2,A2)+dot(w3,A3))*r;
@@ -99,8 +117,13 @@ vec2 solve() {
 
 // Reads of the 1/4 level at x,y in its texels, four samples each.
 vec2 level;
-#define OLDER(at) VALUE4(textureLod(previous,(at)/level,0.0))
-#define NEWER(at) VALUE4(textureLod(current,(at)/level,0.0))
+VALUE4 edgeQuad(VALUE4 q,vec2 at) {
+    if(at.x<0.5)q.yw=mix(q.xz,q.yw,VALUE(max(at.x+0.5,0.0)));
+    if(at.y<0.5)q.zw=mix(q.xy,q.zw,VALUE(max(at.y+0.5,0.0)));
+    return q;
+}
+#define OLDER(at) edgeQuad(VALUE4(textureLod(previous,(at)/level,0.0)),at)
+#define NEWER(at) edgeQuad(VALUE4(textureLod(current,(at)/level,0.0)),at)
 bool outside(vec2 at,float r) { return any(lessThan(at,vec2(r))) || any(greaterThan(at,level-r)); }
 // 4x4 samples of the newer picture and what each of them counts.
 VALUE4 n0,n1,n2,n3,w0,w1,w2,w3;
@@ -120,9 +143,10 @@ VALUE wider(vec2 at,vec2 v,vec2 D,vec2 E) {
     for(int i=0;i<16;i++) {
         vec2 quad=at+vec2(2*(i&3),2*(i>>2))-2.5; // its middle
         if(outside(quad,0.5) || outside(quad-v,0.5) || outside(quad-v-D,0.5) || outside(quad-E,0.5))continue;
-        VALUE4 w=abs(OLDER(quad-0.5-v)-NEWER(quad-0.5));
-        sum+=float(dot(w,abs(OLDER(quad-0.5-v-D)-NEWER(quad-0.5-E))));
-        all+=float(dot(w,w));
+        // The energy of a low-contrast patch can be subnormal in FP16.
+        vec4 w=abs(vec4(OLDER(quad-0.5-v))-vec4(NEWER(quad-0.5)));
+        sum+=dot(w,abs(vec4(OLDER(quad-0.5-v-D))-vec4(NEWER(quad-0.5-E))));
+        all+=dot(w,w);
     }
     return all>0.0?VALUE(min(sum/all,1000.0)):NONE;
 }
@@ -193,8 +217,11 @@ void main() {
     n0=NEWER(to-1.5); n1=NEWER(to+vec2(0.5,-1.5)); n2=NEWER(to+vec2(-1.5,0.5)); n3=NEWER(to+0.5);
     w0=abs(OLDER(from-1.5)-n0); w1=abs(OLDER(from+vec2(0.5,-1.5))-n1);
     w2=abs(OLDER(from+vec2(-1.5,0.5))-n2); w3=abs(OLDER(from+0.5)-n3);
-    // At least 0.16 in all, so the sum of squares is at least 0.0016.
-    VALUE norm=VALUE(1.0)/(dot(w0,w0)+dot(w1,w1)+dot(w2,w2)+dot(w3,w3));
+    // The centre bonus can lift a sum below 0.16 past the gate.
+    float energy=dot(vec4(w0),vec4(w0))+dot(vec4(w1),vec4(w1))
+                +dot(vec4(w2),vec4(w2))+dot(vec4(w3),vec4(w3));
+    if(energy<=0.0)return;
+    VALUE norm=VALUE(1.0/energy);
     w0*=norm; w1*=norm; w2*=norm; w3*=norm;
 
     // Where was that in the older picture? Row by row, eight columns of quads

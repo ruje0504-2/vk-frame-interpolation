@@ -7,6 +7,10 @@
 #define VALUE float
 #define VALUE4 vec4
 #endif
+#ifdef VKFI_FILTER_CONTROL
+#extension GL_GOOGLE_include_directive : require
+#include "test_filter.glsl"
+#endif
 layout(push_constant) uniform Config {
     vec2 target;   // pixel size of the 1/32 vector field written here
     vec2 extent;   // pixel size of the output stream
@@ -42,6 +46,20 @@ VALUE offset;        // difference of the block means of the last cost
 
 // Weights of the four taps along one axis: a tap counts while it lies
 // inside both pictures.
+// A negative first tap can still have a valid neighbour in the
+// packed read. Restore its weight without fetching another texel.
+void clampFirst(vec2 at,inout VALUE4 a,inout VALUE4 right,inout VALUE4 below) {
+    if(at.x<0.5) {
+        VALUE t=VALUE(max(at.x+0.5,0.0));
+        a.yw=mix(a.xz,a.yw,t);
+        below.yw=mix(below.xz,below.yw,t);
+    }
+    if(at.y<0.5) {
+        VALUE t=VALUE(max(at.y+0.5,0.0));
+        a.zw=mix(a.xy,a.zw,t);
+        right.zw=mix(right.xy,right.zw,t);
+    }
+}
 VALUE4 inside(float c,float h,float n) {
     vec4 low=c-abs(h)+TAPS, high=c+abs(h)+TAPS;
     return VALUE4(greaterThan(low,vec4(0.499)))*VALUE4(lessThan(high,vec4(n-0.499)));
@@ -59,6 +77,10 @@ VALUE cost(vec2 D) {
     VALUE4 A2=VALUE4(textureLod(previous,a+vec2(0.0,two.y),LOD)), A3=VALUE4(textureLod(previous,a+two,LOD));
     VALUE4 B0=VALUE4(textureLod(current,b,LOD)), B1=VALUE4(textureLod(current,b+vec2(two.x,0.0),LOD));
     VALUE4 B2=VALUE4(textureLod(current,b+vec2(0.0,two.y),LOD)), B3=VALUE4(textureLod(current,b+two,LOD));
+    if(any(lessThan(centre-abs(h),vec2(2.0)))) {
+        clampFirst(centre-h-1.5,A0,A1,A2);
+        clampFirst(centre+h-1.5,B0,B1,B2);
+    }
     VALUE4 w0=mx.xyxy*my.xxyy, w1=mx.zwzw*my.xxyy, w2=mx.xyxy*my.zzww, w3=mx.zwzw*my.zzww;
     VALUE r=VALUE(1.0)/n;
     VALUE ma=(dot(w0,A0)+dot(w1,A1)+dot(w2,A2)+dot(w3,A3))*r;
@@ -94,7 +116,7 @@ void main() {
     for(int i=0;i<72;i++) {
         vec2 v=vec2(0);
         if(i<3) {
-            if(i>0)v=round((i==1?last.xy:last.zw)/scale);
+            if(i>0)v=floor((i==1?last.xy:last.zw)/scale+0.5);
             if(i>0 && v==vec2(0))continue;
         } else if(i<52) {
             if(i==3)start=best;

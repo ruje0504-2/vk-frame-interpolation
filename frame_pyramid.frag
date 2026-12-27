@@ -16,9 +16,8 @@ layout(push_constant) uniform Config {
     float first;   // 1 reads the RGB history, 0 the luma level below
     float last;    // unused here
 } cfg;
-// One level of the luma pyramid. Each level halves the previous one with a
-// 4x4 box (four bilinear taps on texel corners), so the coarse levels used
-// for large motion carry no aliasing from fine texture.
+// One level of the luma pyramid. Each level halves the previous one with four
+// bilinear taps at destination cell corners (a 4x4 box at exact 2:1).
 // The 1/2 level is a plain luma image. Every coarser level keeps a 2x2 quad
 // of its own texels in each texel: (x,y), (x+1,y), (x,y+1), (x+1,y+1). One
 // bilinear read of such a level returns four filtered luma samples a texel
@@ -28,8 +27,8 @@ layout(binding=1) uniform sampler2D source;
 layout(location=0) out vec4 luma;
 
 vec2 uv, px;
-VALUE tap(float x,float y) { return VALUE(textureLod(source,uv+vec2(x,y)*px,0.0).r); }
-VALUE3 row(float y) { return VALUE3(tap(-1.0,y),tap(1.0,y),tap(3.0,y)); }
+VALUE tap(float x,float y) { return VALUE(textureLod(source,(uv+vec2(x,y))/cfg.target,0.0).r); }
+VALUE3 row(float y) { return VALUE3(tap(0.0,y),tap(1.0,y),tap(2.0,y)); }
 
 void main() {
     uv=gl_FragCoord.xy/cfg.target;
@@ -42,8 +41,12 @@ void main() {
         luma=vec4(float(dot(sum,VALUE3(0.0625,0.125,0.0625))));
         return;
     }
-    // Nine corner taps cover the four overlapping boxes.
+    // Nine shared corners also pack exact neighbours at e.g. 45 -> 22.
+    uv=floor(gl_FragCoord.xy);
     VALUE3 middle=row(1.0);
-    VALUE3 upper=row(-1.0)+middle, lower=middle+row(3.0);
+    VALUE3 upper=row(0.0)+middle, lower=middle+row(2.0);
     luma=vec4(VALUE4(upper.xy+upper.yz,lower.xy+lower.yz)*VALUE(0.25));
+    // Clamp the neighbour itself, not just the source of its outer tap.
+    if(uv.x+1.0>=cfg.target.x)luma.yw=luma.xz;
+    if(uv.y+1.0>=cfg.target.y)luma.zw=luma.xy;
 }

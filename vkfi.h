@@ -384,7 +384,10 @@ static inline VkResult vkfi__render_pass(const VkfiResources *r,VkFormat format,
     const VkRenderPassCreateInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=1,
         .pAttachments=&attachment,.subpassCount=1,.pSubpasses=&subpass,
         .dependencyCount=internal?2u:0u,.pDependencies=dependencies};
-    return vkCreateRenderPass(r->device,&info,r->allocator,out);
+    VkRenderPass pass;
+    const VkResult status=vkCreateRenderPass(r->device,&info,r->allocator,&pass);
+    if(status==VK_SUCCESS)*out=pass;
+    return status;
 }
 
 static inline VkResult vkfi__pipeline(const VkfiResources *r,VkShaderModule vertex,VkShaderModule fragment,
@@ -411,7 +414,10 @@ static inline VkResult vkfi__pipeline(const VkfiResources *r,VkShaderModule vert
         .pStages=stages,.pVertexInputState=&input,.pInputAssemblyState=&assembly,.pViewportState=&view,
         .pRasterizationState=&raster,.pMultisampleState=&samples,.pColorBlendState=&blend,
         .pDynamicState=&dynamic,.layout=r->layout,.renderPass=pass};
-    return vkCreateGraphicsPipelines(r->device,VK_NULL_HANDLE,1,&info,r->allocator,out);
+    VkPipeline pipeline;
+    const VkResult status=vkCreateGraphicsPipelines(r->device,VK_NULL_HANDLE,1,&info,r->allocator,&pipeline);
+    if(status==VK_SUCCESS)*out=pipeline;
+    return status;
 }
 
 /* Creates every image, view, render pass, framebuffer, descriptor and
@@ -473,7 +479,9 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
         const VkImageCreateInfo ii={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
             .format=plan[i].format,.extent={plan[i].size.width,plan[i].size.height,1},.mipLevels=plan[i].levels,
             .arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,.usage=plan[i].usage};
-        VKFI__TRY(vkCreateImage(d,&ii,a,plan[i].image));
+        VkImage image;
+        VKFI__TRY(vkCreateImage(d,&ii,a,&image));
+        *plan[i].image=image;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(d,*plan[i].image,&req);
         total=(total+req.alignment-1)/req.alignment*req.alignment;
@@ -490,7 +498,9 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
         if(types&(1u<<i))type=i;
     if(type==UINT32_MAX) { vkfi_destroy(r); return VK_ERROR_FEATURE_NOT_PRESENT; }
     const VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=total,.memoryTypeIndex=type};
-    VKFI__TRY(vkAllocateMemory(d,&ai,a,&r->memory));
+    VkDeviceMemory allocation;
+    VKFI__TRY(vkAllocateMemory(d,&ai,a,&allocation));
+    r->memory=allocation;
     for(unsigned i=0;i<IMAGES;i++)VKFI__TRY(vkBindImageMemory(d,*plan[i].image,r->memory,offsets[i]));
 
     /* Views: one per image over all its levels in the order above, then the
@@ -504,7 +514,9 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
         const VkImageViewCreateInfo vi={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=*plan[p].image,
             .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=plan[p].format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,
             single?(i-IMAGES)%PACKED:0,single?1:plan[p].levels,0,1}};
-        VKFI__TRY(vkCreateImageView(d,&vi,a,&v[i]));
+        VkImageView view;
+        VKFI__TRY(vkCreateImageView(d,&vi,a,&view));
+        v[i]=view;
     }
     const VkImageView coarsest=v[0],rough=v[1],coarse=v[2],found=v[3],fine=v[4],field=v[5];
     const VkImageView *state=v+6,*history=v+8,*half=v+10,*luma=v+12,*motion=v+14,*level=v+IMAGES;
@@ -532,24 +544,32 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
     for(unsigned i=0;i<TARGETS;i++) {
         const VkFramebufferCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=fbs[i].pass,
             .attachmentCount=1,.pAttachments=&fbs[i].view,.width=fbs[i].size.width,.height=fbs[i].size.height,.layers=1};
-        VKFI__TRY(vkCreateFramebuffer(d,&fi,a,fbs[i].fb));
+        VkFramebuffer framebuffer;
+        VKFI__TRY(vkCreateFramebuffer(d,&fi,a,&framebuffer));
+        *fbs[i].fb=framebuffer;
     }
 
     const VkSamplerCreateInfo si={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=VK_FILTER_LINEAR,
         .minFilter=VK_FILTER_LINEAR,.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.maxLod=VK_LOD_CLAMP_NONE};
-    VKFI__TRY(vkCreateSampler(d,&si,a,&r->sampler));
+    VkSampler sampler;
+    VKFI__TRY(vkCreateSampler(d,&si,a,&sampler));
+    r->sampler=sampler;
     VkDescriptorSetLayoutBinding slots[VKFI_BINDINGS];
     for(unsigned i=0;i<VKFI_BINDINGS;i++)slots[i]=(VkDescriptorSetLayoutBinding){i,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,NULL};
     const VkDescriptorSetLayoutCreateInfo li={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount=VKFI_BINDINGS,.pBindings=slots};
-    VKFI__TRY(vkCreateDescriptorSetLayout(d,&li,a,&r->set_layout));
+    VkDescriptorSetLayout set_layout;
+    VKFI__TRY(vkCreateDescriptorSetLayout(d,&li,a,&set_layout));
+    r->set_layout=set_layout;
     const VkPushConstantRange push={VK_SHADER_STAGE_FRAGMENT_BIT,0,VKFI_PUSH_BYTES};
     const VkPipelineLayoutCreateInfo pli={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount=1,.pSetLayouts=&r->set_layout,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
-    VKFI__TRY(vkCreatePipelineLayout(d,&pli,a,&r->layout));
+    VkPipelineLayout layout;
+    VKFI__TRY(vkCreatePipelineLayout(d,&pli,a,&layout));
+    r->layout=layout;
 
     /* Each pass statically uses only its own bindings:
      *   pyramid    1 source (RGB history or the level below)
@@ -566,7 +586,9 @@ static inline VkResult vkfi_create(const VkfiCreateInfo *info,VkfiResources *r) 
     const VkDescriptorPoolSize capacity={VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,SETS*VKFI_BINDINGS};
     const VkDescriptorPoolCreateInfo dpi={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets=SETS,.poolSizeCount=1,.pPoolSizes=&capacity};
-    VKFI__TRY(vkCreateDescriptorPool(d,&dpi,a,&r->pool));
+    VkDescriptorPool pool;
+    VKFI__TRY(vkCreateDescriptorPool(d,&dpi,a,&pool));
+    r->pool=pool;
     VkDescriptorSet *targets[SETS];
     for(unsigned s=0;s<2;s++) {
         VkDescriptorSet **t=targets+s*PER_SLOT;

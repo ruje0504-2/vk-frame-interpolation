@@ -34,6 +34,8 @@ static VkfiResources resources,reference; /* reference: the FP32 build */
 static VkfiShaders shaders,reference_shaders;
 static VkfiState state,reference_state;
 static bool mixed;
+static VkPipeline control_search,control_refine;
+static bool vary_alpha;
 
 static uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
     VkPhysicalDeviceMemoryProperties p;
@@ -229,7 +231,7 @@ static void draw(uint8_t *out,Scene *scene,float t) {
             const float v=rgb[c]<0?0:rgb[c]>1?1:rgb[c];
             out[4*(y*W+x)+c]=(uint8_t)(v*255.f+0.5f);
         }
-        out[4*(y*W+x)+3]=255;
+        out[4*(y*W+x)+3]=vary_alpha?(uint8_t)(x+3*y+(unsigned)((t+1)*37)):255;
     }
 }
 
@@ -321,6 +323,7 @@ static void read_image(VkImage image,unsigned mip,Map *o) {
     for(size_t i=0;i<n;i++) {
         const uint16_t u=((const uint16_t *)pixels)[i];
         const int e=(u>>10)&31,m=u&1023;
+        CHECK(e!=31); /* NaN or infinity */
         o->p[i]=(u>>15?-1.f:1.f)*(e?ldexpf(1.f+(float)m/1024.f,e-15):ldexpf((float)m/1024.f,-14));
     }
     memcpy(pixels,keep,sizeof(keep));
@@ -821,21 +824,182 @@ static void stress(unsigned mode) {
  * rounding would otherwise add up from stage to stage. Returns the share of
  * texels, in percent, off by more than `near` in some channel, or by more than
  * `fourth` in the last of four. */
-static double follow(VkImage image,unsigned mip,Map *mine,float near,float fourth) {
-    Map theirs=map_new(mine->w,mine->h,mine->c);
-    read_image(image,mip,&theirs);
+static double different(const Map *mine,Map theirs,float near,float fourth) {
     unsigned n=0;
     for(int i=0;i<mine->w*mine->h;i++) {
         bool far=false;
         for(int c=0;c<mine->c;c++)far=far || !(fabsf(theirs.p[i*mine->c+c]-mine->p[i*mine->c+c])<=(c<3?near:fourth));
         n+=far;
     }
-    const double share=100.0*n/(mine->w*mine->h);
+    return 100.0*n/(mine->w*mine->h);
+}
+static double follow(VkImage image,unsigned mip,Map *mine,float near,float fourth) {
+    Map theirs=map_new(mine->w,mine->h,mine->c);
+    read_image(image,mip,&theirs);
+    const double share=different(mine,theirs,near,fourth);
     map_free(mine);
     *mine=theirs;
     return share;
 }
-static void check_mirror(unsigned mode) {
+static void begin_pass(void) {
+    const VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
+}
+static void submit_pass(void) {
+    CHECK(vkEndCommandBuffer(cmd)==VK_SUCCESS);
+    const VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
+    CHECK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue)==VK_SUCCESS);
+}
+/* The 1/32 parabola can amplify a few sampler ulps into tenths of a
+ * pixel. Replay the same shader on exactly the same inputs with texelFetch
+ * and FP32 interpolation. Only forgive discrepancies reproduced by changing
+ * the filter alone. Keep the production field as the next stage's input. */
+static void check_sampler(Map *mine,bool first) {
+    const unsigned slot=state.current;
+    const VkExtent2D size={(unsigned)mine->w,(unsigned)mine->h};
+    Map control=map_new(mine->w,mine->h,4);
+    begin_pass();
+    vkfi_pass(&resources,cmd,resources.motion_pass,first?control_search:control_refine,
+              resources.state_targets[0],size,first?resources.search_sets[slot]:resources.refine_sets[slot],0,0,0);
+    submit_pass();
+    read_image(resources.state[0],0,&control);
+    const double exact=different(mine,control,0.25f,0.25f);
+    Map native=map_new(mine->w,mine->h,4);
+    read_image(first?resources.coarsest:resources.rough,0,&native);
+    const double raw=different(mine,native,0.25f,0.25f);
+    const double filter=different(&native,control,0.25f,0.25f);
+    /* Attribute errors per component, never by subtracting population
+     * counts. Even a sampler-only change must stay within 1/8 of a search
+     * texel on 95% of tiles. Costs and confidence keep the 0.25 bound. */
+    const int scale=first?32:16,n=mine->w*mine->h;
+    int unexplained=0,large=0;
+    for(int i=0;i<n;i++) {
+        bool other=false,far=false;
+        for(int c=0;c<4;c++) {
+            const int j=4*i+c;
+            const float delta=fabsf(native.p[j]-control.p[j]);
+            if(fabsf(native.p[j]-mine->p[j])>0.25f &&
+               (delta<=0.125f || fabsf(control.p[j]-mine->p[j])>0.25f))other=true;
+            if(delta>(c<2?0.125f*scale:0.25f))far=true;
+        }
+        unexplained+=other; large+=far;
+    }
+    printf("  1/%d >0.25: native %.2f%%, FP32 control %.2f%%, sampler delta %.2f%%, unexplained %.2f%%, large %.2f%%\n",
+           scale,raw,exact,filter,100.*unexplained/n,100.*large/n);
+    CHECK(exact<5 && 20*unexplained<n && 20*large<n);
+    map_free(mine);
+    *mine=native;
+    map_free(&control);
+}
+static void packed_neighbours(const Map *m) {
+    for(int y=0;y<m->h;y++)for(int x=0;x<m->w;x++) {
+        const float *q=texel(m,x,y);
+        for(int c=1;c<4;c++)CHECK(fabsf(q[c]-*fetch(m,x+(c&1),y+(c>>1)))<=0.0005f);
+        if(x+1==m->w)CHECK(q[0]==q[1] && q[2]==q[3]);
+        if(y+1==m->h)CHECK(q[0]==q[2] && q[1]==q[3]);
+    }
+    /* Check outside and fractional taps against independently clamped R.
+     * At 640x360 the 1/8 -> 1/16 reduction includes 45 -> 22. */
+    for(int j=-4;j<=5;j++)for(int i=-4;i<=5;i++) {
+        const float x=i*0.25f,y=j*0.25f;
+        float q[4];
+        sample_quad(m,x,y,q);
+        for(int c=0;c<4;c++)CHECK(fabsf(q[c]-sample1(m,x+(c&1),y+(c>>1)))<0.0006f);
+    }
+}
+static double state_error(const Work *work,int block) {
+    Map gpu=map_new(W/4,H/4,4);
+    read_image(resources.state[block&1],0,&gpu);
+    const int n=gpu.w*gpu.h;
+    double sum=0;
+    for(int i=0;i<n;i++)for(int c=0;c<4;c++)sum+=fabsf(work->s[block][c*n+i]-gpu.p[i*4+c]);
+    map_free(&gpu);
+    return sum/(4*n);
+}
+static void parity(const Motion *m,const float *weights,float phase,bool independent_run,const char *scene) {
+    const Region all={0,0,W,H};
+    Map features=map_new(W/4,H/4,EVIDENCE);
+    Work k={0};
+    const int blocks=blocks_of(m->mode);
+    evidence_all(m,phase,&features);
+    network_forward(&k,m,&features,phase,blocks,weights,all);
+    network_image(&k,m,phase,all,images[0]);
+    double sum=0,changed=0;
+    unsigned count=0;
+    for(size_t i=0;i<W*H;i++) {
+        const uint8_t *a=images[0]+4*i,*b=pixels+BYTES+4*i;
+        CHECK(a[3]==b[3] && b[3]==m->newer.rgba[4*i+3]);
+        const int d=abs(a[0]-b[0])+abs(a[1]-b[1])+abs(a[2]-b[2]);
+        sum+=d;
+        if(k.pixel[i].kind!=STILL) { changed+=d; count++; }
+        else CHECK(!d);
+    }
+    CHECK(count);
+    sum/=W*H*3;
+    changed/=count*3;
+    const double previous=state_error(&k,blocks-1),last=state_error(&k,blocks);
+    printf("mode %d %s %s %.3f: image %.4f, changed %.4f, state MAE %.5f / %.5f\n",
+           m->mode,independent_run?"independent":"stage",scene,phase,sum,changed,previous,last);
+    CHECK(sum<1 && changed<1);
+    /* With identical inputs only sampler/ALU error remains. Independent
+     * states also reflect discrete changes in the selected motion layer. */
+    const double limit=independent_run?0.25:0.02;
+    CHECK(previous<limit && last<limit);
+    if(!independent_run && blocks==2) {
+        /* Mode 0 overwrote the encoder output with its second residual.
+         * Replay only the encoder and check that missing state as well. */
+        begin_pass();
+        vkfi_pass(&resources,cmd,resources.motion_pass,resources.context,resources.state_targets[0],
+                  vkfi_level(resources.extent,1),resources.context_sets[state.current],phase,0,0);
+        submit_pass();
+        CHECK(state_error(&k,0)<limit);
+    }
+    work_free(&k);
+    map_free(&features);
+}
+/* Re-synthesize from the two GPU histories without any CPU input. */
+static void synthesize(float phase) {
+    begin_pass();
+    VkImageMemoryBarrier b=vkfi_edge(output.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                     0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0,0,NULL,0,NULL,1,&b);
+    vkfi_synthesize(&state,&resources,cmd,output.image,output.framebuffer,phase);
+    readback(1);
+    submit_pass();
+}
+static void independent(Scene *scene,const char *name,int mode,const float *weights) {
+    Motion m=motion_new(W,H,mode);
+    vary_alpha=true;
+    CHECK(frame(scene,-1,epoch,now_us,20,60)==0);
+    CHECK(frame(scene,0,epoch,now_us+50000,20,60)==2);
+    CHECK(frame(scene,1,epoch,now_us+100000,20,60)==2);
+    now_us+=250000;epoch++;
+    draw(endpoints[0],scene,-1); draw(endpoints[1],scene,0); draw(endpoints[2],scene,1);
+    vary_alpha=false;
+    memcpy(images[1],pixels+BYTES,BYTES);
+    estimate(&m,endpoints[0],endpoints[1]);
+    const size_t n=(size_t)m.last.w*m.last.h*4;
+    memcpy(m.last.p,m.motion.p,n*sizeof(float));
+    size_t active=0;
+    for(size_t i=0;i<n;i++)active+=m.last.p[i]!=0;
+    CHECK(active);
+    estimate(&m,endpoints[1],endpoints[2]);
+    /* Neither GPU maps nor a GPU history vector enter this CPU chain. */
+    static const float phases[]={1.f/3.f,0.5f,2.f/3.f};
+    for(int j=0;j<3;j++) {
+        synthesize(phases[j]);
+        if(j!=1)CHECK(!memcmp(pixels+BYTES,j==0?images[1]:pixels+3*BYTES,BYTES));
+        parity(&m,weights,phases[j],true,name);
+    }
+    motion_free(&m);
+}
+static void check_mirror(unsigned mode,const char *directory) {
+    VkShaderModule a=shader(directory,"frame_search","_control"),b=shader(directory,"frame_refine","_control");
+    CHECK(vkfi__pipeline(&resources,shaders.vertex,a,resources.motion_pass,&control_search)==VK_SUCCESS);
+    CHECK(vkfi__pipeline(&resources,shaders.vertex,b,resources.motion_pass,&control_refine)==VK_SUCCESS);
+    vkDestroyShaderModule(device,a,NULL); vkDestroyShaderModule(device,b,NULL);
     static float weights[WEIGHTS];
     CHECK(weights_read(VKFI_WEIGHTS,weights));
     CHECK(blocks_of((int)mode)==(int)vkfi_blocks(mode));
@@ -855,10 +1019,14 @@ static void check_mirror(unsigned mode) {
             const unsigned slot=s?state.current:state.current^1;
             pyramid(picture[s],s?pixels:older,W,H);
             FOLLOW(luma,resources.half[slot],0,&picture[s]->half,0.006f,0.006f);
-            for(unsigned k=0;k<PACKED;k++)FOLLOW(luma,resources.luma[slot],k,&picture[s]->quad[k],0.006f,0.006f);
+            for(unsigned k=0;k<PACKED;k++) {
+                packed_neighbours(&picture[s]->quad[k]);
+                FOLLOW(luma,resources.luma[slot],k,&picture[s]->quad[k],0.006f,0.006f);
+                packed_neighbours(&picture[s]->quad[k]);
+            }
         }
-        search(&m);                          FOLLOW(worst,resources.coarsest,0,&m.coarsest,0.25f,0.25f);
-        refine(&m);                          FOLLOW(worst,resources.rough,0,&m.rough,0.25f,0.25f);
+        search(&m); check_sampler(&m.coarsest,true);
+        refine(&m); check_sampler(&m.rough,false);
         propagate(&m,&m.rough,&m.coarse,false);FOLLOW(worst,resources.coarse,0,&m.coarse,0.25f,0.25f);
         objects(&m);                         FOLLOW(worst,resources.found,0,&m.objects,0.25f,0.25f);
         /* Half a pixel more: the snap to whole pixels compares colours. The
@@ -867,20 +1035,93 @@ static void check_mirror(unsigned mode) {
         filter(&m);                          FOLLOW(worst,resources.motion[state.current],0,&m.motion,0.25f,0.25f);
         quarter_flow(&m);                    FOLLOW(worst,resources.field,0,&m.flow,0.25f,0.25f);
 #undef FOLLOW
-        Map evidence_map=map_new(m.flow.w,m.flow.h,EVIDENCE);
-        evidence_all(&m,0.5f,&evidence_map);
-        Work work;
-        memset(&work,0,sizeof(work));
-        const Region all={0,0,W,H};
-        network_forward(&work,&m,&evidence_map,0.5f,blocks_of((int)mode),weights,all);
-        network_image(&work,&m,0.5f,all,images[0]);
-        double sum=0;
-        for(size_t j=0;j<BYTES;j++)sum+=abs(images[0][j]-pixels[BYTES+j]);
-        sum/=W*H*3;
-        printf("mode %u CPU copy, %-9s stages differ on %.2f%% (luma), %.2f%% (vectors) and %.2f%% (last step), image by %.3f steps\n",
-               mode,scenes[i].name,luma,worst,snapped,sum);
-        CHECK(luma<1 && worst<5 && snapped<10 && sum<1);
-        work_free(&work);map_free(&evidence_map);motion_free(&m);
+        printf("mode %u CPU copy, %s: luma %.2f%%, vectors %.2f%%, fine %.2f%%\n",mode,scenes[i].name,luma,worst,snapped);
+        CHECK(luma<1 && worst<5 && snapped<10);
+        synthesize(0.5f); /* restore state[0] used by the control passes */
+        parity(&m,weights,0.5f,false,scenes[i].name);
+        motion_free(&m);
+        independent(scene,scenes[i].name,(int)mode,weights);
+    }
+    vkDestroyPipeline(device,control_search,NULL);
+    vkDestroyPipeline(device,control_refine,NULL);
+}
+
+static void constant_map(VkFramebuffer target,const float value[4]) {
+    const VkExtent2D size=vkfi_level(resources.extent,1);
+    const VkRenderPassBeginInfo begin={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass=resources.motion_pass,.framebuffer=target,.renderArea={{0,0},size}};
+    vkCmdBeginRenderPass(cmd,&begin,VK_SUBPASS_CONTENTS_INLINE);
+    VkClearAttachment clear={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT};
+    memcpy(clear.clearValue.color.float32,value,4*sizeof(float));
+    const VkClearRect all={{{0,0},size},0,1};
+    vkCmdClearAttachments(cmd,1,&clear,1,&all);
+    vkCmdEndRenderPass(cmd);
+}
+/* Force fractional flow and a known state. Compare only pixels with
+ * partial fallback whose RGB would actually change under double damping. */
+static void check_detail(unsigned mode) {
+    float weights[WEIGHTS];
+    CHECK(weights_read(VKFI_WEIGHTS,weights));
+    pattern=sharp; pan_speed=7.5f; pan_vertical=-1.25f;
+    CHECK(frame(pan,0,epoch,now_us,30,60)==0);
+    CHECK(frame(pan,1,epoch,now_us+33333,30,60)==1);
+    now_us+=200000;epoch++;
+    draw(older,pan,0);
+    Motion m={.w=W,.h=H,.older.rgba=older,.newer.rgba=pixels};
+    for(int layered=0;layered<=1;layered++) {
+        const float s[]={-0.75f,0.75f,1.f,layered?2.25f:0.5f};
+        float flow[]={2.75f,-1.25f,layered?-1.5f:2.75f,layered?2.5f:-1.25f};
+        m.flow=(Map){1,1,4,flow};
+        begin_pass();
+        constant_map(resources.field_target,flow);
+        constant_map(resources.state_targets[vkfi_blocks(mode)&1],s);
+        submit_pass();
+        for(int j=0;j<3;j++) {
+            const float f=j==0?1.f/3.f:j==1?0.5f:2.f/3.f;
+            begin_pass();
+            VkImageMemoryBarrier start=vkfi_edge(output.image,VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0,0,NULL,0,NULL,1,&start);
+            vkfi_pass(&resources,cmd,resources.pass,resources.interpolate,output.framebuffer,
+                      resources.extent,resources.sets[state.current],f,0,0);
+            VkImageMemoryBarrier b=vkfi_edge(output.image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,final,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0,0,NULL,0,NULL,1,&b);
+            readback(1);
+            submit_pass();
+            unsigned count=0;
+            double sum=0,wrong=0;
+            for(int y=8;y<H-8;y+=2)for(int x=8;x<W-8;x+=2) {
+                Pixel p;
+                float features[PIXEL+STATE],hidden[HIDDEN],z[DECISIONS],correct[3],twice[3];
+                pixel_features(&m,x,y,f,features,&p);
+                if(p.kind!=(layered?LAYERED:SINGLE))continue;
+                /* Avoid a different branch after 8-bit sampler rounding. */
+                const float d=largest(p.old0,p.new0);
+                if(!layered && d<0.03f)continue;
+                if(layered && fabsf(d-largest(p.old1,p.new1)-0.0125f)<0.015f)continue;
+                memcpy(features+PIXEL,s,sizeof(s));
+                convolve(&CONV[JOIN],weights,features,hidden,1,1,NULL);
+                leaky(hidden,HIDDEN);
+                convolve(&CONV[DECIDE],weights,hidden,z,1,1,NULL);
+                const float fallback=layered?z[3]:s[3];
+                if(!(fallback>0.15f && fallback<0.85f))continue;
+                compose(&p,f,z,s,correct,NULL,0,NULL,NULL);
+                for(int i=0;i<2;i++)for(int c=0;c<3;c++)p.detail[i][c]*=1-fallback;
+                compose(&p,f,z,s,twice,NULL,0,NULL,NULL);
+                const uint8_t *gpu=pixels+BYTES+4*(y*W+x);
+                for(int c=0;c<3;c++) {
+                    const int a=(int)(255*fclamp(correct[c],0,1)+0.5f),b=(int)(255*fclamp(twice[c],0,1)+0.5f);
+                    if(abs(a-b)<3)continue;
+                    sum+=abs(a-gpu[c]);wrong+=abs(b-gpu[c]);count++;
+                }
+            }
+            printf("  %s detail %.3f: %u channels, MAE %.3f vs double %.3f\n",
+                   layered?"layered":"single",f,count,sum/(count+1e-9),wrong/(count+1e-9));
+            CHECK(count>64 && sum<count && sum*2<wrong);
+        }
     }
 }
 
@@ -1052,7 +1293,8 @@ int main(int argc,char **argv) {
             printf("mode %u mixed and FP32 builds: %u images differ by %.3f steps on average, %.3f at most\n",
                    mode,builds.images,builds.sum/builds.images,builds.worst);
             memset(&builds,0,sizeof(builds));
-        } else check_mirror(mode);
+        } else check_mirror(mode,directory);
+        check_detail(mode);
         check_filter_edges();
         teardown();
     }

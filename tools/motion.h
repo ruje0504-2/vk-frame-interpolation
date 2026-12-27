@@ -24,13 +24,24 @@ static inline float fclamp(float v,float a,float b) { return v<a?a:v>b?b:v; }
 static inline float smooth_step(float a,float b,float x) { x=fclamp((x-a)/(b-a),0,1); return x*x*(3-2*x); }
 static inline float apart(Vec2 a,Vec2 b) { a.x-=b.x; a.y-=b.y; return sqrtf(a.x*a.x+a.y*a.y); }
 static inline bool same(Vec2 a,Vec2 b) { return a.x==b.x && a.y==b.y; }
-/* Nearest binary16 value, for the range the shaders store. */
+/* Binary32 to binary16, returned as float. Saturate overflow and retain
+ * signed zero. Subnormals have a fixed quantum of 2^-24, including ties
+ * to zero and to the smallest normal. Leave NaNs visible to validation. */
 static inline float half(float v) {
     uint32_t u;
-    memcpy(&u,&v,4);
-    u+=0xfffu+((u>>13)&1u);
-    u&=~0x1fffu;
-    memcpy(&v,&u,4);
+    memcpy(&u,&v,sizeof(u));
+    const uint32_t a=u&0x7fffffffu;
+    if(a>0x7f800000u)return v;
+    if(a>=0x477fe000u)return copysignf(65504.f,v);
+    if(a<0x38800000u) {
+        if(a<=0x33000000u)return copysignf(0.f,v);
+        const unsigned shift=126u-(a>>23);
+        const uint32_t m=(a&0x7fffffu)|0x800000u;
+        const uint32_t rounded=(m+((1u<<(shift-1))-1u)+((m>>shift)&1u))>>shift;
+        return copysignf((float)rounded*0x1p-24f,v);
+    }
+    u=(u+0xfffu+((u>>13)&1u))&~0x1fffu;
+    memcpy(&v,&u,sizeof(u));
     return v;
 }
 static Map map_new(int w,int h,int c) {
@@ -49,6 +60,21 @@ static inline void sample(const Map *m,float x,float y,float *out) {
     const float *a=fetch(m,ix,iy),*b=fetch(m,ix+1,iy),*c=fetch(m,ix,iy+1),*d=fetch(m,ix+1,iy+1);
     const float wa=(1-tx)*(1-ty),wb=tx*(1-ty),wc=(1-tx)*ty,wd=tx*ty;
     for(int i=0;i<m->c;i++)out[i]=wa*a[i]+wb*b[i]+wc*c[i]+wd*d[i];
+}
+/* A packed read clamps the base texel before its +1 channels. At
+ * the top/left edge those channels must instead clamp independently. */
+static inline void sample_quad(const Map *m,float x,float y,float out[4]) {
+    sample(m,x,y,out);
+    if(x<0.5f) {
+        const float t=fmaxf(0,x+0.5f);
+        out[1]=out[0]+t*(out[1]-out[0]);
+        out[3]=out[2]+t*(out[3]-out[2]);
+    }
+    if(y<0.5f) {
+        const float t=fmaxf(0,y+0.5f);
+        out[2]=out[0]+t*(out[2]-out[0]);
+        out[3]=out[1]+t*(out[3]-out[1]);
+    }
 }
 static inline float sample1(const Map *m,float x,float y) {
     x-=0.5f; y-=0.5f;
@@ -128,12 +154,15 @@ static void pyramid(Picture *p,const uint8_t *rgba,int w,int h) {
         const Map *s=k?&p->quad[k-1]:&p->half;
         o=&p->quad[k];
         for(int y=0;y<o->h;y++)for(int x=0;x<o->w;x++) {
-            const float cx=((float)x+0.5f)*(float)s->w/(float)o->w,cy=((float)y+0.5f)*(float)s->h/(float)o->h;
+            /* Shared corners are boundaries of the destination cells, even
+             * for odd reductions (45 -> 22). Duplicate the final cell. */
             float t[3][3],*q=texel(o,x,y);
-            for(int j=0;j<3;j++)for(int i=0;i<3;i++)t[j][i]=sample1(s,cx+(float)(2*i-1),cy+(float)(2*j-1));
+            for(int j=0;j<3;j++)for(int i=0;i<3;i++)
+                t[j][i]=sample1(s,(float)(x+i)/(float)o->w*(float)s->w,
+                                   (float)(y+j)/(float)o->h*(float)s->h);
             for(int i=0;i<4;i++) {
-                const int a=i&1,b=i>>1;
-                q[i]=half(0.25f*(t[b][a]+t[b][a+1]+t[b+1][a]+t[b+1][a+1]));
+                const int a=(i&1) && x+1<o->w,b=(i>>1) && y+1<o->h;
+                q[i]=half(0.25f*((t[b][a]+t[b+1][a])+(t[b][a+1]+t[b+1][a+1])));
             }
         }
     }
@@ -158,8 +187,8 @@ static float block_cost(const Motion *m,int k,Vec2 p,Vec2 d,Block *b) {
     for(int j=0;j<4;j+=2)for(int i=0;i<4;i+=2) {
         float q[4],r[4];
         const float ox=(float)i-1.5f,oy=(float)j-1.5f;
-        sample(A,cx-hx+ox,cy-hy+oy,q);
-        sample(B,cx+hx+ox,cy+hy+oy,r);
+        sample_quad(A,cx-hx+ox,cy-hy+oy,q);
+        sample_quad(B,cx+hx+ox,cy+hy+oy,r);
         for(int c=0;c<4;c++) { b->a[j+(c>>1)][i+(c&1)]=q[c]; b->b[j+(c>>1)][i+(c&1)]=r[c]; }
     }
     float ma=0,mb=0,sum=0,spread=0;
@@ -448,7 +477,7 @@ typedef struct Patch { float v[16]; } Patch;
 static inline bool inside(const Map *m,float x,float y,float r) { return x>=r && y>=r && x<=(float)m->w-r && y<=(float)m->h-r; }
 static inline bool patch(const Map *m,float x,float y,Patch *p) {
     if(!inside(m,x,y,1.5f))return false;
-    for(int i=0;i<4;i++)sample(m,x-1.5f+(float)(i&1)*2,y-1.5f+(float)(i>>1)*2,p->v+4*i);
+    for(int i=0;i<4;i++)sample_quad(m,x-1.5f+(float)(i&1)*2,y-1.5f+(float)(i>>1)*2,p->v+4*i);
     return true;
 }
 /* Weighted difference between `now` and the older picture around x,y. */
@@ -469,10 +498,10 @@ static float wider(const Map *older,const Map *newer,float x,float y,Vec2 v,Vec2
         float now[4],was[4],here[4],there[4];
         if(!inside(newer,ax,ay,0.5f) || !inside(older,ax-v.x,ay-v.y,0.5f) ||
            !inside(older,ax-v.x-d.x,ay-v.y-d.y,0.5f) || !inside(newer,ax-e.x,ay-e.y,0.5f))continue;
-        sample(newer,ax-0.5f,ay-0.5f,now);
-        sample(older,ax-0.5f-v.x,ay-0.5f-v.y,was);
-        sample(older,ax-0.5f-v.x-d.x,ay-0.5f-v.y-d.y,here);
-        sample(newer,ax-0.5f-e.x,ay-0.5f-e.y,there);
+        sample_quad(newer,ax-0.5f,ay-0.5f,now);
+        sample_quad(older,ax-0.5f-v.x,ay-0.5f-v.y,was);
+        sample_quad(older,ax-0.5f-v.x-d.x,ay-0.5f-v.y-d.y,here);
+        sample_quad(newer,ax-0.5f-e.x,ay-0.5f-e.y,there);
         for(int c=0;c<4;c++) { const float w=fabsf(was[c]-now[c]); sum+=w*fabsf(here[c]-there[c]); all+=w*w; }
     }
     return all>0?sum/all:NONE;

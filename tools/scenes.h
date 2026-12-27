@@ -290,7 +290,7 @@ static void render(const Scene *s,float t,uint8_t *out,int8_t *owner) {
             const float dx=(float)x-b->x0-(b->x1-b->x0)*t,dy=(float)y-b->y0-(b->y1-b->y0)*t,d=(dx*dx+dy*dy)/(b->r*b->r);
             if(d<1)light*=1.f+b->strength*(1-d)*(1-d);
         }
-        const float grain=s->noise>0?s->noise*(hash2(x,y,(uint32_t)(s->seed+(uint64_t)(t*977.f)))-0.5f):0;
+        const float grain=s->noise>0?s->noise*(hash2(x,y,(uint32_t)(s->seed+(uint64_t)(int64_t)(t*977.f)))-0.5f):0;
         uint8_t *o=out+4*(y*FW+x);
         for(int c=0;c<3;c++) {
             const float v=sum[c]*light+lift+grain;

@@ -5,9 +5,12 @@
  *   train_cnn --from tools/weights.txt --steps 6000 --rate 5e-4
  *             --clip play.rgb:1280x720          continue on recorded footage
  *   train_cnn --from tools/weights.txt --steps 0
- *                                               measure and export only
+ *                                               measure only, no writes
+ *   train_cnn --from tools/weights.txt --steps 0 --export
+ *                                               explicitly regenerate files
+ *   train_cnn --check-grad                      finite differences, no writes
  *
- * Run it in the repository: the result goes to tools/weights.txt and into the
+ * With positive steps or --export, the result goes to tools/weights.txt and the
  * weight blocks of frame_context, frame_network and frame_midpoint.
  *
  * A clip is raw RGB24 at 60 fps with sides that are multiples of 4, e.g.
@@ -19,7 +22,12 @@
  * The vectors come from the real motion passes (motion.h), so the network sees
  * the mistakes it will meet. Runs repeat exactly for the same build, options
  * and seed, whatever the number of threads. */
+#define _POSIX_C_SOURCE 200809L
 #include <time.h>
+#include <limits.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #ifdef _OPENMP
 #include <omp.h>
 #else
@@ -34,7 +42,15 @@ enum { BATCH=32, CROP=128, MARGIN=16, MAX_CLIPS=64 };
  * held-out scenes also use textures that no training scene has. */
 static const uint64_t VALID_SEED=900000000ull,HELD_SEED=500000000ull;
 
-typedef struct Clip { const char *path; int w,h; long frames; } Clip;
+typedef struct Window { long at; int step; bool history; } Window;
+typedef struct Index { Window *v; size_t n; } Index;
+typedef struct Clip {
+    const char *path;
+    int w,h;
+    long frames;
+    Index train[2],held[2]; /* stride 2, stride 3 */
+} Clip;
+typedef struct Example { const Clip *clip; Window window; int inner; } Example;
 static Clip clips[MAX_CLIPS];
 static int clip_count;
 static float procedural=1; /* share of procedural pairs */
@@ -137,41 +153,95 @@ static bool read_frame(FILE *file,const Clip *c,long at,uint8_t *rgba) {
     free(rgb);
     return ok;
 }
-static double difference(const uint8_t *a,const uint8_t *b,size_t n) {
+/* One sequential scan per clip. Keep four RGB frames and differences
+ * for lags 1..3. A window must be continuous through *both* third phases.
+ * The same checks apply to history, entirely within its partition. */
+typedef struct Delta { double mean; bool changed; } Delta;
+typedef struct Differences { Delta lag[3]; } Differences;
+static Delta difference(const uint8_t *a,const uint8_t *b,size_t bytes) {
     uint64_t sum=0;
-    for(size_t i=0;i<4*n;i++)sum+=(uint64_t)abs(a[i]-b[i]);
-    return (double)sum/(double)(3*n);
-}
-/* From the part of the clips that trains or, with `held`, from the rest. */
-static void recorded_item(Item *it,Motion work[3],uint64_t seed,bool held,int mode) {
-    Rng r={seed^0xbb67ae8584caa73bull};
-    for(int attempt=0;attempt<50;attempt++) {
-        const Clip *c=&clips[choose(&r,clip_count)];
-        const int step=2+choose(&r,2),inner=step==2?1:1+choose(&r,2);
-        const long split=c->frames-c->frames/10,first=held?split:0,last=held?c->frames:split;
-        const long at=first+step+(long)((rng_next(&r)>>1)%(uint64_t)(last-first-2*step));
-        FILE *file=fopen(c->path,"rb");
-        if(!file)fail("cannot read",c->path);
-        item_size(it,c->w,c->h,mode);
-        uint8_t *before=picture(c->w,c->h);
-        const size_t n=(size_t)c->w*(size_t)c->h;
-        if(!read_frame(file,c,at,it->older) || !read_frame(file,c,at+step,it->newer) ||
-           !read_frame(file,c,at+inner,it->truth) || !read_frame(file,c,at-step,before))fail("cannot read",c->path);
-        fclose(file);
-        it->f=(float)inner/(float)step;
-        it->cut=false;
-        /* Repeated frames and cuts have no usable answer. */
-        const double a=difference(it->truth,it->older,n),b=difference(it->newer,it->truth,n);
-        const bool good=fmin(a,b)*6>fmax(a,b) || fmax(a,b)<0.2;
-        if(good || attempt==49) { item_finish(it,scratch(work,c->w,c->h,mode),before); free(before); return; }
-        free(before);
+    int maximum=0;
+    for(size_t i=0;i<bytes;i++) {
+        const int d=abs(a[i]-b[i]);
+        sum+=(unsigned)d;
+        maximum=imax(maximum,d);
     }
+    return (Delta){(double)sum/(double)bytes,maximum>2};
+}
+static bool continuous(const Differences *d,long at,int step) {
+    double low=256,high=0;
+    for(int i=0;i<step;i++) {
+        const double change=d[at+i].lag[0].mean;
+        low=fmin(low,change); high=fmax(high,change);
+    }
+    /* RGB code values. Reject stills, large jumps and isolated cuts. */
+    if(low<0.2 || high>55 || high>=6*low)return false;
+    for(int span=2;span<=step;span++)for(int i=0;i+span<=step;i++) {
+        const Delta gap=d[at+i].lag[span-1];
+        if(gap.mean<0.2 || gap.mean<0.2*low)return false; /* A -> B -> A */
+    }
+    return d[at].lag[step-1].changed;
+}
+static void index_clip(Clip *c,FILE *file) {
+    const size_t bytes=(size_t)c->w*c->h*3;
+    const long split=c->frames-c->frames/10;
+    Differences *d=calloc((size_t)c->frames,sizeof(*d));
+    if(!d)fail("cannot allocate clip index",c->path);
+    uint8_t *ring=grow(NULL,4*bytes);
+    rewind(file);
+    for(long i=0;i<c->frames;i++) {
+        uint8_t *now=ring+(i%4)*bytes;
+        if(fread(now,1,bytes,file)!=bytes)fail("cannot read",c->path);
+        for(int lag=1;lag<=3 && i>=lag;lag++)
+            d[i-lag].lag[lag-1]=difference(now,ring+((i-lag)%4)*bytes,bytes);
+    }
+    free(ring);
+    for(int held=0;held<2;held++)for(int step=2;step<=3;step++) {
+        const long first=held?split:0,last=held?c->frames:split;
+        Index *idx=&(held?c->held:c->train)[step-2];
+        idx->v=grow(NULL,(size_t)(last-first)*sizeof(Window));
+        size_t seeds=0;
+        for(long at=first;at+step<last;at++) {
+            if(!continuous(d,at,step))continue;
+            const bool history=at>=first+step && continuous(d,at-step,step);
+            idx->v[idx->n++]=(Window){at,step,history};
+            seeds+=history;
+        }
+        printf("%s %s %d->60: %zu valid / %ld windows, %zu with history\n",
+               c->path,held?"held":"train",60/step,idx->n,last-first-step,seeds);
+    }
+    free(d);
+    if(!c->train[0].n && !c->train[1].n)fail("no valid training windows",c->path);
+}
+static void recorded_item(Item *it,Motion work[3],Example sample,int mode) {
+    const Clip *c=sample.clip;
+    const Window a=sample.window;
+    FILE *file=fopen(c->path,"rb");
+    if(!file)fail("cannot read",c->path);
+    item_size(it,c->w,c->h,mode);
+    uint8_t *before=a.history?picture(c->w,c->h):NULL;
+    if(!read_frame(file,c,a.at,it->older) || !read_frame(file,c,a.at+a.step,it->newer) ||
+       !read_frame(file,c,a.at+sample.inner,it->truth) ||
+       (before && !read_frame(file,c,a.at-a.step,before)))fail("cannot read",c->path);
+    fclose(file);
+    it->f=(float)sample.inner/(float)a.step;
+    it->cut=false;
+    item_finish(it,scratch(work,c->w,c->h,mode),before);
+    free(before);
+}
+static Example training_example(Rng *rng) {
+    const Clip *c=&clips[choose(rng,clip_count)];
+    int j=choose(rng,2);
+    if(!c->train[j].n)j^=1;
+    const Index *index=&c->train[j];
+    const Window w=index->v[rng_next(rng)%index->n];
+    return (Example){c,w,1+choose(rng,j+1)};
 }
 static void training_item(Item *it,Motion work[3],uint64_t seed) {
     Rng r={seed^0xa54ff53a5f1d36f1ull};
     const bool recorded=clip_count && !chance(&r,procedural);
     const int mode=choose(&r,3);
-    if(recorded) { recorded_item(it,work,seed,false,mode); return; }
+    if(recorded) { recorded_item(it,work,training_example(&r),mode); return; }
     procedural_item(it,work,seed,false,mode,PHASES[choose(&r,4)],NULL);
 }
 /* A crop with changing pixels, and the region around it that decides it. */
@@ -199,9 +269,57 @@ static const char *const FILE_HEAD=
     "# outputs, inputs, taps (1x1 or 3x3) and dilation, then one row of input\n"
     "# weights per output for each tap (row by row from the top left), then a\n"
     "# row of biases. Values are binary16 numbers.\n";
+/* Stage all selected outputs before publishing any of them. Each rename
+ * replaces one complete file. Keep sibling hard links until the whole set
+ * succeeds, so a failed rename can restore every earlier replacement. */
+typedef struct Output {
+    char path[1024],tmp[1032],backup[1032];
+    bool staged,saved,installed;
+} Output;
+static Output outputs[4];
+static int output_count;
+static void cleanup_export(void) {
+    while(output_count) {
+        Output *o=&outputs[--output_count];
+        if(o->installed) {
+            if(o->saved?rename(o->backup,o->path):remove(o->path))
+                fprintf(stderr,"rollback failed for %s (backup %s)\n",o->path,o->backup);
+        } else if(o->saved && remove(o->backup))perror(o->backup);
+        if(o->staged && remove(o->tmp))perror(o->tmp);
+    }
+}
+static FILE *stage(const char *path) {
+    Output *o=&outputs[output_count++];
+    if(strlen(path)>=sizeof(o->path))fail("path too long",path);
+    strcpy(o->path,path);
+    snprintf(o->tmp,sizeof(o->tmp),"%s.tmp",path);
+    snprintf(o->backup,sizeof(o->backup),"%s.bak",path);
+    struct stat st;
+    if(!lstat(path,&st)) {
+        if(!S_ISREG(st.st_mode) || link(path,o->backup))fail("cannot back up",path);
+        o->saved=true;
+    } else if(errno!=ENOENT)fail("cannot inspect",path);
+    FILE *f=fopen(o->tmp,"wbx");
+    if(!f)fail("cannot stage",path);
+    o->staged=true;
+    return f;
+}
+static void finish_file(FILE *f,const char *path) {
+    const int error=ferror(f);
+    if(fclose(f) || error)fail("cannot write",path);
+}
+static void publish(void) {
+    for(int i=0;i<output_count;i++) {
+        Output *o=&outputs[i];
+        if(rename(o->tmp,o->path))fail("cannot install",o->path);
+        o->staged=false;
+        o->installed=true;
+    }
+    for(int i=0;i<output_count;i++)outputs[i].installed=false;
+    cleanup_export();
+}
 static void write_weights(const char *path,const float *w) {
-    FILE *f=fopen(path,"w");
-    if(!f)fail("cannot write",path);
+    FILE *f=stage(path);
     fputs(FILE_HEAD,f);
     for(int c=0;c<CONVS;c++) {
         const Conv *k=&CONV[c];
@@ -214,10 +332,20 @@ static void write_weights(const char *path,const float *w) {
             fputc('\n',f);
         }
     }
-    if(fclose(f))fail("cannot write",path);
+    finish_file(f,path);
+    float check[WEIGHTS];
+    if(!weights_read(outputs[output_count-1].tmp,check) || memcmp(w,check,sizeof(check)))
+        fail("invalid staged weights",path);
 }
-/* Half precision without subnormal numbers, as both shader builds use. */
-static void round_weights(float *w) { for(int i=0;i<WEIGHTS;i++)w[i]=fabsf(w[i])<6.2e-5f?0:half(w[i]); }
+/* Export normal binary16 literals or zero so mixed shaders can flush
+ * subnormals. Validate the unrounded optimizer output before saturation. */
+static void round_weights(float *w) {
+    for(int i=0;i<WEIGHTS;i++) {
+        if(!weight_valid(w[i]))fail("non-finite or out-of-range weights","binary16");
+        const float q=half(w[i]);
+        w[i]=fabsf(q)<0x1p-14f?0:q;
+    }
+}
 
 /* Push the decisions a little further from the middle of their ranges, so the
  * ones training leaves within a few percent of a limit reach it exactly.
@@ -280,23 +408,25 @@ static void append_layer(Text *t,const float *w,const Conv *k,const char *const 
 static void replace_block(const char *folder,const char *name,const char *block) {
     static const char *const begin="// BEGIN WEIGHTS\n",*const end="// END WEIGHTS";
     char path[1024];
-    snprintf(path,sizeof(path),"%s/%s",folder,name);
+    if(snprintf(path,sizeof(path),"%s/%s",folder,name)>=(int)sizeof(path))fail("path too long",folder);
     FILE *f=fopen(path,"rb");
     if(!f)fail("cannot read",path);
     Text old={0},new={0};
     char line[4096];
     while(fgets(line,sizeof(line),f))append(&old,line);
-    fclose(f);
+    const int error=ferror(f);
+    if(fclose(f) || error)fail("cannot read",path);
     char *a=old.p?strstr(old.p,begin):NULL,*b=a?strstr(a,end):NULL;
-    if(!b)fail("no weight block in",path);
+    if(!b || strstr(a+1,begin) || strstr(old.p,end)!=b || strstr(b+1,end))fail("invalid weight block in",path);
     while(b[-1]==' ')b--;
     a+=strlen(begin);
     const char keep=*a;
     *a=0; append(&new,old.p); *a=keep;
     append(&new,block);
     append(&new,b);
-    f=fopen(path,"wb");
-    if(!f || fwrite(new.p,1,new.n,f)!=new.n || fclose(f))fail("cannot write",path);
+    f=stage(path);
+    if(fwrite(new.p,1,new.n,f)!=new.n)fail("cannot write",path);
+    finish_file(f,path);
     free(old.p); free(new.p);
 }
 static void write_shaders(const char *folder,const float *w) {
@@ -422,9 +552,9 @@ static void measure(Score *s,const Item *it,const uint8_t *image,const int8_t *o
     }
 }
 static void add_score(Score *a,const Score *b) {
-    double *x=(double *)a;
-    const double *y=(const double *)b;
-    for(size_t i=0;i<sizeof(*a)/sizeof(double);i++)x[i]+=y[i];
+    for(int i=0;i<KINDS;i++) { a->error[i]+=b->error[i]; a->count[i]+=b->count[i]; }
+    a->square+=b->square; a->detail+=b->detail; a->sharp+=b->sharp;
+    a->stuck+=b->stuck; a->moved+=b->moved;
 }
 static void print_score(const char *name,const Score *s) {
     double mean[KINDS];
@@ -434,21 +564,20 @@ static void print_score(const char *name,const Score *s) {
         snprintf(text[k],sizeof(text[k]),s->count[k]>0?"%.3f":"-",mean[k]);
     }
     printf("  %-22s %6s %7.2f %8s %8s %9s %7.1f%% %7.2f%% %7s\n",name,text[CHANGED],
-           10*log10(65025.0*s->count[EVERY]/(s->square+1e-9)),text[HIDDEN_ONCE],text[OBJECTS],text[ZOOMED],
+           s->count[EVERY]?10*log10(65025.0*s->count[EVERY]/(s->square+1e-9)):0,text[HIDDEN_ONCE],text[OBJECTS],text[ZOOMED],
            100*s->sharp/(s->detail+1e-9),100*s->stuck/(s->moved+1e-9),text[CUT]);
 }
-/* Both syntheses on `n` pairs per mode, procedural or from the clips. What is
- * hidden or an object is only known for the former. */
+/* A fixed list per cadence for all three modes and all baselines. */
 enum { VALIDATION, HELD_OUT, RECORDED };
-static void compare(int kind,int n,const float *weights) {
+static void compare(int kind,int n,const Example *examples,const float *weights,const float *baseline) {
     static const char *const title[]={"Validation scenes","Held-out scenes","Recorded pairs kept out of training"};
     printf("%s: mean error (0..255) of changed pixels, PSNR (dB) of all, error where the\n"
            "surface is hidden in one real frame, on independent objects, under zoom/roll/tilt, gradient\n"
            "kept, share stuck at the newer frame, error at cuts\n",title[kind]);
     for(int mode=0;mode<3;mode++) {
-        Score sum[2],*each=grow(NULL,(size_t)n*2*sizeof(Score));
-        memset(sum,0,sizeof(sum));
-        memset(each,0,(size_t)n*2*sizeof(Score));
+        const int columns=baseline?3:2;
+        Score sum[3]={0},*each=calloc((size_t)n*columns,sizeof(Score));
+        if(!each)fail("out of memory","scores");
 #pragma omp parallel
         {
             Motion work[3];
@@ -464,7 +593,7 @@ static void compare(int kind,int n,const float *weights) {
                 int w=FW,h=FH;
                 if(kind==RECORDED) {
                     memset(&it.scene,0,sizeof(it.scene));
-                    recorded_item(&it,work,VALID_SEED+(uint64_t)i,true,mode);
+                    recorded_item(&it,work,examples[i],mode);
                     w=it.m.w; h=it.m.h;
                 }
                 const size_t full=(size_t)w*(size_t)h;
@@ -479,28 +608,71 @@ static void compare(int kind,int n,const float *weights) {
                 const Region all={0,0,w,h};
                 network_forward(&k,&it.m,&it.evidence,it.f,blocks_of(mode),weights,all);
                 network_image(&k,&it.m,it.f,all,image);
-                measure(&each[2*i],&it,image,owner,hidden);
+                Score *row=each+(size_t)columns*i;
+                measure(row,&it,image,owner,hidden);
+                if(baseline) {
+                    if(!memcmp(weights,baseline,sizeof(float)*WEIGHTS))row[2]=row[0];
+                    else {
+                        network_forward(&k,&it.m,&it.evidence,it.f,blocks_of(mode),baseline,all);
+                        network_image(&k,&it.m,it.f,all,image);
+                        measure(row+2,&it,image,owner,hidden);
+                    }
+                }
                 for(int y=0;y<h;y++)for(int x=0;x<w;x++) {
                     float c[3];
                     rules(&it.m,x,y,it.f,c);
                     for(int j=0;j<3;j++)image[4*(y*w+x)+j]=(uint8_t)(fclamp(c[j],0,1)*255.f+0.5f);
                 }
-                measure(&each[2*i+1],&it,image,owner,hidden);
+                measure(row+1,&it,image,owner,hidden);
             }
             for(int i=0;i<3;i++)if(work[i].w)motion_free(&work[i]);
             work_free(&k); free(owner); free(hidden); free(image);
             if(it.m.w)item_free(&it);
         }
-        for(int i=0;i<2*n;i++)add_score(&sum[i&1],&each[i]);
+        for(int i=0;i<n;i++)for(int j=0;j<columns;j++)add_score(&sum[j],each+(size_t)columns*i+j);
         free(each);
         if(!mode)printf("  %-22s %6s %7s %8s %8s %9s %8s %8s %7s\n","","error","PSNR","hidden","objects","zoom/roll","gradient","stuck","cut");
         char line[64];
         snprintf(line,sizeof(line),"mode %d with network",mode);
         print_score(line,&sum[0]);
-        snprintf(line,sizeof(line),"mode %d fixed rules",mode);
+        if(baseline) {
+            snprintf(line,sizeof(line),"mode %d frozen --from",mode);
+            print_score(line,&sum[2]);
+        }
+        snprintf(line,sizeof(line),"mode %d 184bfa9 rules",mode);
         print_score(line,&sum[1]);
     }
     fflush(stdout);
+}
+
+/* Spread a bounded number of unique starts across each clip's last
+ * tenth. Never reuse a short tail to fill a quota. Both thirds use the
+ * very same windows, and each target contributes once to the table. */
+static void compare_clips(int limit,const float *weights,const float *baseline) {
+    for(int j=0;j<2;j++) {
+        size_t n=0;
+        for(int i=0;i<clip_count;i++) {
+            const size_t count=clips[i].held[j].n;
+            n+=count<(size_t)limit?count:(size_t)limit;
+        }
+        const int step=j+2;
+        if(n>(size_t)INT_MAX/(step-1))fail("too many held examples","--evaluate");
+        printf("Held %d->60: %zu distinct windows, %zu targets (%s) per mode\n",
+               60/step,n,n*(step-1),j?"1/3 and 2/3":"1/2");
+        if(!n)continue;
+        Example *examples=grow(NULL,n*(step-1)*sizeof(*examples));
+        size_t at=0;
+        for(int i=0;i<clip_count;i++) {
+            const Index *idx=&clips[i].held[j];
+            const size_t take=idx->n<(size_t)limit?idx->n:(size_t)limit;
+            for(size_t k=0;k<take;k++) {
+                const Window w=idx->v[k*(idx->n/take)+k*(idx->n%take)/take];
+                for(int inner=1;inner<step;inner++)examples[at++]=(Example){&clips[i],w,inner};
+            }
+        }
+        compare(RECORDED,(int)at,examples,weights,baseline);
+        free(examples);
+    }
 }
 
 /* ---- Training ---- */
@@ -520,6 +692,14 @@ static void initialise(float *w,uint64_t seed) {
         }
     }
 }
+/* The last warm-up step is the unique peak. The final step reaches
+ * exactly zero, except for a one-update run which uses the peak. */
+static float schedule(int step,int steps) {
+    const int warm=imin(200,steps/10+1);
+    if(step<warm)return (float)(step+1)/(float)warm;
+    if(step+1==steps)return 0;
+    return 0.5f*(1+cosf(3.14159265f*(float)(step+1-warm)/(float)(steps-warm)));
+}
 static void train(float *w,int steps,float rate,int pool,int fresh,uint64_t seed) {
     const int threads=omp_get_max_threads();
     Item *items=calloc((size_t)pool,sizeof(Item));
@@ -535,12 +715,13 @@ static void train(float *w,int steps,float rate,int pool,int fresh,uint64_t seed
     printf("%d training pairs in %.1f s\n",pool,seconds()-start);
     fflush(stdout);
     Rng r={seed^0x1f83d9abfb41bd6bull};
-    int since=0;
+    size_t since=0;
     for(int step=0;step<steps;step++) {
         /* New pairs replace the oldest ones while the others are used. */
         const int spot=(int)(made%(uint64_t)pool);
         struct { int item; Region region,inner; } job[BATCH];
         double part[BATCH];
+        size_t changed[BATCH];
         for(int b=0;b<BATCH;b++) {
             job[b].item=(spot+fresh+choose(&r,pool-fresh))%pool;
             random_crop(&r,&items[job[b].item],&job[b].region,&job[b].inner);
@@ -554,25 +735,26 @@ static void train(float *w,int steps,float rate,int pool,int fresh,uint64_t seed
             const int blocks=blocks_of(it->m.mode);
             network_forward(&nets[t],&it->m,&it->evidence,it->f,blocks,w,job[b].region);
             part[b]=network_backward(&nets[t],it->truth,it->marked,it->m.w,it->f,blocks,w,grads+b*WEIGHTS,job[b].region,job[b].inner);
+            changed[b]=nets[t].changed;
         }
         made+=(uint64_t)fresh;
-        for(int b=0;b<BATCH;b++)loss+=part[b];
-        since+=BATCH;
+        size_t pixels=0;
+        for(int b=0;b<BATCH;b++) { pixels+=changed[b]; loss+=part[b]*(double)changed[b]; }
+        since+=pixels;
         /* Adam with decoupled decay, linear warm-up and a cosine to zero. */
-        const int warm=imin(200,steps/10+1);
-        const float lr=rate*(step<warm?(float)(step+1)/(float)warm:0.5f*(1+cosf(3.14159265f*(float)(step-warm)/(float)(steps-warm))));
+        const float lr=rate*schedule(step,steps);
         const float ca=1-powf(0.9f,(float)(step+1)),cb=1-powf(0.999f,(float)(step+1));
-        for(int i=0;i<WEIGHTS;i++) {
+        for(int i=0;pixels && i<WEIGHTS;i++) {
             float g=0;
-            for(int b=0;b<BATCH;b++)g+=grads[b*WEIGHTS+i];
-            g/=BATCH;
+            for(int b=0;b<BATCH;b++)g+=grads[b*WEIGHTS+i]*(float)changed[b];
+            g/=(float)pixels;
             m[i]=0.9f*m[i]+0.1f*g;
             v[i]=0.999f*v[i]+0.001f*g*g;
             w[i]-=lr*(m[i]/ca/(sqrtf(v[i]/cb)+1e-8f)+1e-4f*w[i]);
         }
         if(step+1==steps || seconds()-shown>20) {
             shown=seconds();
-            printf("step %6d/%d  loss %.5f  %.0f s\n",step+1,steps,loss/since,shown-start);
+            printf("step %6d/%d  loss %.5f  %.0f s\n",step+1,steps,since?loss/(double)since:0,shown-start);
             fflush(stdout);
             loss=0; since=0;
         }
@@ -581,17 +763,117 @@ static void train(float *w,int steps,float rate,int pool,int fresh,uint64_t seed
     for(int i=0;i<pool;i++)item_free(&items[i]);
     free(items); free(work); free(nets); free(grads); free(m); free(v);
 }
+/* Independent loss evaluation in double precision, using the unquantized
+ * composited colour as in training. Do not call the gradient routine here. */
+static double numeric_loss(const Work *k,const Item *it) {
+    const size_t full=(size_t)it->m.w*it->m.h;
+    size_t count=0;
+    double sum=0;
+    for(size_t i=0;i<full;i++) {
+        if(k->pixel[i].kind==STILL)continue;
+        float z[DECISIONS],s[STATE],colour[3];
+        for(int c=0;c<DECISIONS;c++)z[c]=k->z[c*full+i];
+        for(int c=0;c<STATE;c++)s[c]=k->up[c*full+i];
+        compose(k->pixel+i,it->f,z,s,colour,NULL,0,NULL,NULL);
+        for(int c=0;c<3;c++) {
+            const double e=colour[c]-it->truth[4*i+c]/255.;
+            sum+=(it->marked[i]?OCCLUDED:1)*sqrt(e*e+1e-5);
+        }
+        count++;
+    }
+    return count?sum/(3*count):0;
+}
+static int gradient_check(void) {
+    /* Include both dilations, repeated edges, interpolation, single and
+     * layered flow, skipped pixels, marks and both signs of the leaky ReLU.
+     * Biases keep finite differences away from switches and clip points. */
+    enum { SIDE=12, N=SIDE*SIDE };
+    Item it={0};
+    item_size(&it,SIDE,SIDE,0);
+    it.f=1.f/3.f;
+    const Region all={0,0,SIDE,SIDE};
+    Rng rng={111};
+    for(int i=0;i<N;i++) {
+        for(int c=0;c<3;c++) {
+            it.older[4*i+c]=(uint8_t)(50+choose(&rng,100));
+            it.newer[4*i+c]=i%5?(uint8_t)(110+choose(&rng,90)):it.older[4*i+c];
+            it.truth[4*i+c]=(uint8_t)(35+choose(&rng,180));
+        }
+        it.marked[i]=i%7==0;
+    }
+    for(int i=0;i<N/16;i++) {
+        float *v=it.m.flow.p+4*i;
+        v[0]=0.625f; v[1]=-0.375f;
+        v[2]=i%3?-0.75f:v[0]; v[3]=i%3?0.5f:v[1];
+        for(int c=0;c<EVIDENCE;c++)it.evidence.p[i*EVIDENCE+c]=uniform(&rng,-1,1);
+    }
+    float w[WEIGHTS],grad[WEIGHTS]={0},errors[(BLOCKS+1)*STATE*N/16];
+    for(int i=0;i<WEIGHTS;i++)w[i]=uniform(&rng,-0.04f,0.04f);
+    for(int l=0;l<CONVS;l++) {
+        const Conv *c=&CONV[l];
+        float *bias=w+c->at+c->in*c->out*c->size*c->size;
+        if(!(l&1))for(int j=0;j<c->out;j++)bias[j]=j%3?0.35f:-0.35f;
+        else if(l==REDUCE)bias[3]=0.4f;
+        else if(l==DECIDE) { bias[0]=0.08f; bias[1]=0.12f; bias[2]=-0.2f; bias[3]=0.32f; }
+    }
+    Work k={.round_error=errors};
+    network_forward(&k,&it.m,&it.evidence,it.f,BLOCKS,w,all);
+    const double loss=network_backward(&k,it.truth,it.marked,SIDE,it.f,BLOCKS,w,grad,all,all);
+    if(k.changed!=N-(N+4)/5 || fabs(loss-numeric_loss(&k,&it))>1e-6)fail("incorrect loss","--check-grad");
+    k.frozen=true;
+    const float epsilon=0.002f;
+    double worst=0;
+    unsigned bad=0;
+    for(int i=0;i<WEIGHTS;i++) {
+        const float orig=w[i];
+        w[i]=orig+epsilon;
+        network_forward(&k,&it.m,&it.evidence,it.f,BLOCKS,w,all);
+        const double plus=numeric_loss(&k,&it);
+        w[i]=orig-epsilon;
+        network_forward(&k,&it.m,&it.evidence,it.f,BLOCKS,w,all);
+        const double minus=numeric_loss(&k,&it);
+        w[i]=orig;
+        const double numeric=(plus-minus)/((orig+epsilon)-(orig-epsilon)),err=fabs(numeric-grad[i]);
+        if(!(err<=5e-6+0.005*fabs(numeric))) {
+            if(bad<5)fprintf(stderr,"weight %d: analytic %.8g, numerical %.8g\n",i,grad[i],numeric);
+            bad++;
+        }
+        worst=fmax(worst,err);
+    }
+    printf("gradient check: %d weights, %zu changed pixels, max abs error %.3g, %u failures (frozen binary16 rounding errors)\n",
+           WEIGHTS,k.changed,worst,bad);
+    work_free(&k);
+    item_free(&it);
+    return bad?1:0;
+}
+static int count_arg(const char *text) {
+    char *end;
+    const long n=strtol(text,&end,10);
+    if(end==text || *end || n<0 || n>INT_MAX)fail("invalid count",text);
+    return (int)n;
+}
 static void add_clip(char *text) {
-    Clip c={text,0,0,0};
+    Clip c={.path=text};
     char *colon=strrchr(text,':');
-    if(!colon || sscanf(colon+1,"%dx%d",&c.w,&c.h)!=2 || c.w<128 || c.h<128 || c.w%4 || c.h%4 || clip_count==MAX_CLIPS)
-        fail("--clip needs FILE:WIDTHxHEIGHT with multiples of 4",text);
+    char *sep=colon?strchr(colon+1,'x'):NULL;
+    if(!sep || clip_count==MAX_CLIPS)fail("--clip needs FILE:WIDTHxHEIGHT",text);
+    *sep=0;
+    c.w=count_arg(colon+1);
+    c.h=count_arg(sep+1);
     *colon=0;
+    if(c.w<128 || c.h<128 || c.w%4 || c.h%4)
+        fail("clip dimensions must be multiples of 4 and at least 128",text);
     FILE *f=fopen(text,"rb");
     if(!f || fseek(f,0,SEEK_END))fail("cannot read",text);
-    c.frames=ftell(f)/((long)c.w*c.h*3);
-    fclose(f);
+    const long size=ftell(f);
+    if(size<0 || c.w>INT_MAX/4/c.h)fail("unsupported clip size",text);
+    const long bytes=(long)c.w*c.h*3;
+    if(size%bytes)fail("partial RGB frame",text);
+    c.frames=size/bytes;
     if(c.frames<100)fail("a clip needs 100 frames",text);
+    for(int i=0;i<clip_count;i++)if(!strcmp(text,clips[i].path))fail("duplicate clip",text);
+    index_clip(&c,f);
+    fclose(f);
     clips[clip_count++]=c;
 }
 int main(int argc,char **argv) {
@@ -599,43 +881,68 @@ int main(int argc,char **argv) {
     int steps=12000,pool=384,fresh=1,scenes=96;
     float rate=3e-3f,mixed=-1;
     uint64_t seed=1;
+    bool export_files=false,check_grad=false;
     for(int i=1;i<argc;i++) {
         const char *o=argv[i];
+        if(!strcmp(o,"--check-grad")) { check_grad=true; continue; }
+        if(!strcmp(o,"--export")) { export_files=true; continue; }
+        if(!strcmp(o,"--help")) {
+            puts("train_cnn [--from FILE] [--steps N] [--rate R] [--seed S] [--pool N] [--fresh N]\n"
+                 "          [--clip FILE:WxH ...] [--procedural P] [--evaluate N]\n"
+                 "          [--to FILE|-] [--shaders DIR|-] [--export] [--check-grad]\n"
+                 "Positive steps export. --steps 0 measures only unless --export is given.\n"
+                 "--check-grad runs finite differences only and writes nothing.");
+            return 0;
+        }
         if(i+1>=argc)fail("option without value",o);
         char *v=argv[++i];
         if(!strcmp(o,"--from"))from=v;
         else if(!strcmp(o,"--to"))to=v;
         else if(!strcmp(o,"--shaders"))shaders=v;
-        else if(!strcmp(o,"--steps"))steps=atoi(v);
+        else if(!strcmp(o,"--steps"))steps=count_arg(v);
         else if(!strcmp(o,"--rate"))rate=(float)atof(v);
-        else if(!strcmp(o,"--pool"))pool=imax(atoi(v),2);
-        else if(!strcmp(o,"--fresh"))fresh=imax(atoi(v),0);
+        else if(!strcmp(o,"--pool"))pool=imax(count_arg(v),2);
+        else if(!strcmp(o,"--fresh"))fresh=imax(count_arg(v),0);
         else if(!strcmp(o,"--seed"))seed=strtoull(v,NULL,10);
-        else if(!strcmp(o,"--evaluate"))scenes=atoi(v);
+        else if(!strcmp(o,"--evaluate"))scenes=count_arg(v);
         else if(!strcmp(o,"--procedural"))mixed=(float)atof(v);
         else if(!strcmp(o,"--clip"))add_clip(v);
         else fail("unknown option",o);
     }
+    if(check_grad)return gradient_check();
+    if(!isfinite(rate) || rate<0 || !isfinite(mixed) || mixed>1)fail("invalid rate or procedural share","--help");
     fresh=imin(fresh,pool/2);
     procedural=mixed>=0?mixed:clip_count?0.25f:1.f;
-    static float w[WEIGHTS];
-    const double start=seconds();
-    bake_textures(1);
-    printf("%d weights, %d threads, textures in %.1f s\n",WEIGHTS,omp_get_max_threads(),seconds()-start);
+    static float w[WEIGHTS],frozen[WEIGHTS];
     if(!from)initialise(w,seed);
-    else if(!weights_read(from,w))fail("no matching weights in",from);
+    else {
+        if(!weights_read(from,w))fail("invalid weights in",from);
+        memcpy(frozen,w,sizeof(frozen));
+    }
+    const double start=seconds();
+    if(scenes || (steps && procedural>0))bake_textures(1);
+    printf("%d weights, %d threads, textures in %.1f s\n",WEIGHTS,omp_get_max_threads(),seconds()-start);
     if(steps>0) {
         if(from)sharpen(w,false);
         train(w,steps,rate,pool,fresh,seed);
         sharpen(w,true);
     }
     round_weights(w);
-    if(strcmp(to,"-"))write_weights(to,w);
-    if(strcmp(shaders,"-"))write_shaders(shaders,w);
+    if(steps || export_files) {
+        if(atexit(cleanup_export))fail("cannot register export rollback","atexit");
+        if(strcmp(to,"-"))write_weights(to,w);
+        if(strcmp(shaders,"-"))write_shaders(shaders,w);
+        publish();
+    }
     if(scenes>0) {
-        compare(VALIDATION,scenes,w);
-        compare(HELD_OUT,scenes,w);
-        if(clip_count)compare(RECORDED,scenes,w);
+        const float *baseline=from?frozen:NULL;
+        compare(VALIDATION,scenes,NULL,w,baseline);
+        compare(HELD_OUT,scenes,NULL,w,baseline);
+        if(clip_count)compare_clips(scenes,w,baseline);
+    }
+    for(int i=0;i<clip_count;i++)for(int j=0;j<2;j++) {
+        free(clips[i].train[j].v);
+        free(clips[i].held[j].v);
     }
     free(texture_bank);
     return 0;

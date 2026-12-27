@@ -22,6 +22,7 @@
 #ifndef VKFI_NETWORK_H
 #define VKFI_NETWORK_H
 #include "motion.h"
+#include <ctype.h>
 
 enum { EVIDENCE=36, WIDTH=16, STATE=4, PIXEL=16, HIDDEN=8, DECISIONS=4, BLOCKS=2 };
 typedef struct Conv { int in,out,size,dilation,at; } Conv; /* weights [tap][out][in], then biases */
@@ -42,6 +43,25 @@ static const float LEAK=0.1f;
 /* Occlusion decides few pixels but the edges of everything that moves. */
 static const float OCCLUDED=3;
 static const char *const CONV_NAME[CONVS]={"encode","reduce","spread0","merge0","spread1","merge1","join","decide"};
+/* Validate even when a caller uses finite-math optimizations. */
+static inline bool weight_valid(float x) {
+    uint32_t bits;
+    memcpy(&bits,&x,sizeof(bits));
+    return (bits&0x7fffffffu)<=0x477fe000u;
+}
+/* Do not split an overlong number or let an embedded NUL hide junk. */
+static bool weight_token(FILE *f,char *out,size_t cap) {
+    int c;
+    do { c=fgetc(f); } while(c!=EOF && isspace(c));
+    size_t n=0;
+    while(c!=EOF && !isspace(c)) {
+        if(!c || n+1>=cap)return false;
+        out[n++]=(char)c;
+        c=fgetc(f);
+    }
+    out[n]=0;
+    return n!=0;
+}
 /* Weights in the text format of weights.txt. False if they do not fit. */
 static bool weights_read(const char *path,float *w) {
     FILE *f=fopen(path,"r");
@@ -53,13 +73,27 @@ static bool weights_read(const char *path,float *w) {
         const Conv *k=&CONV[c];
         const int taps=k->size*k->size;
         char name[32];
-        int out,in,t,d;
-        ok=fscanf(f,"%31s %d %d %d %d",name,&out,&in,&t,&d)==5 && !strcmp(name,CONV_NAME[c]) &&
-           out==k->out && in==k->in && t==taps && d==k->dilation;
-        for(int i=0;ok && i<CONV_SIZE(k->in,k->out,taps);i++)ok=fscanf(f,"%f",&w[k->at+i])==1;
+        const int shape[]={k->out,k->in,taps,k->dilation};
+        ok=weight_token(f,name,sizeof(name)) && !strcmp(name,CONV_NAME[c]);
+        for(int i=0;ok && i<4;i++) {
+            char want[16];
+            snprintf(want,sizeof(want),"%d",shape[i]);
+            ok=weight_token(f,name,sizeof(name)) && !strcmp(name,want);
+        }
+        for(int i=0;ok && i<CONV_SIZE(k->in,k->out,taps);i++) {
+            char token[96],*end;
+            if(!weight_token(f,token,sizeof(token))) { ok=false; break; }
+            const double value=strtod(token,&end);
+            ok=end!=token && !*end && fabs(value)<=65504.0;
+            if(ok) {
+                w[k->at+i]=(float)value;
+                ok=weight_valid(w[k->at+i]);
+            }
+        }
     }
-    fclose(f);
-    return ok;
+    do { ch=fgetc(f); } while(ch!=EOF && isspace(ch));
+    ok=ok && ch==EOF && !ferror(f);
+    return fclose(f)==0 && ok;
 }
 static inline int blocks_of(int mode) { return mode?1:2; } /* vkfi_blocks */
 
@@ -92,10 +126,10 @@ static inline bool outside(const Motion *m,float x,float y) {
 static void evidence(const Motion *m,int x,int y,float f,float e[EVIDENCE]) {
     const Map *O=&m->older.quad[0],*N=&m->newer.quad[0];
     const float sx=(float)O->w/(float)m->w,sy=(float)O->h/(float)m->h,g=1-f;
-    const float px=((float)x+0.5f)/(float)m->flow.w*(float)m->w,py=((float)y+0.5f)/(float)m->flow.h*(float)m->h;
+    const float px=((float)x+0.5f)*(float)m->w/(float)m->flow.w,py=((float)y+0.5f)*(float)m->h/(float)m->flow.h;
     const float *v=texel(&m->flow,x,y),*w=v+2;
     /* Quads sit half a level texel up and left, centred on the position. */
-#define QUAD(map,ax,ay,out) sample(map,(ax)*sx-0.5f,(ay)*sy-0.5f,out)
+#define QUAD(map,ax,ay,out) sample_quad(map,(ax)*sx-0.5f,(ay)*sy-0.5f,out)
     float a0[4],b0[4],a1[4],b1[4],still0[4],still1[4],ca[4],cb[4],da[4],db[4],t[4],d0[4],d1[4];
     static const float zero[4]={0,0,0,0};
     QUAD(O,px-f*v[0],py-f*v[1],a0); QUAD(N,px+g*v[0],py+g*v[1],b0);
@@ -134,13 +168,15 @@ static void evidence(const Motion *m,int x,int y,float f,float e[EVIDENCE]) {
     const float ux=fclamp(px,rx,(float)m->w-rx),uy=fclamp(py,ry,(float)m->h-ry);
     float back=0,front=0,other=0;
     for(int i=0;i<4;i++) {
-        const float *n=fetch(&m->fine,(int)floorf((ux+around[i][0])/(float)m->w*(float)m->fine.w),(int)floorf((uy+around[i][1])/(float)m->h*(float)m->fine.h));
+        const float *n=fetch(&m->fine,(int)floorf((ux+around[i][0])*(float)m->fine.w/(float)m->w),
+                                      (int)floorf((uy+around[i][1])*(float)m->fine.h/(float)m->h));
         const float sure=certain(n[2]),with_back=alike(n,v),with_front=alike(n,w);
         back+=sure*with_back; front+=sure*with_front; other+=sure*(1-fmaxf(with_back,with_front));
     }
     e[24]=0.25f*back; e[25]=0.25f*front; e[26]=0.25f*other;
     /* And the tile right here? */
-    const float *own=fetch(&m->fine,(int)(px/(float)m->w*(float)m->fine.w),(int)(py/(float)m->h*(float)m->fine.h));
+    const float *own=fetch(&m->fine,(int)(((float)x+0.5f)*(float)m->fine.w/(float)m->flow.w),
+                                   (int)(((float)y+0.5f)*(float)m->fine.h/(float)m->flow.h));
     e[27]=certain(own[2])*(alike(own,w)-alike(own,v));
     const float differ=gap(a1,b1),both=fminf(gap(a0,b0),differ),ga=gap(a0,ca),gb=gap(b0,cb),gc=gap(a1,da),gd=gap(b1,db);
     e[28]=covered(fminf(e[1],e[3]),e[5],e[7]); e[29]=covered(fminf(e[1],e[3]),e[7],e[5]);
@@ -153,6 +189,7 @@ static void evidence(const Motion *m,int x,int y,float f,float e[EVIDENCE]) {
 typedef struct Pixel {
     float old0[3],new0[3],old1[3],new1[3]; /* both layers in both pictures */
     float detail[2][3];                    /* of the layer that matches better */
+    float kernel[2];                       /* max axis coefficient before share and gain */
     float rest[3];                         /* the nearer real frame */
     uint8_t out0,out1;                     /* 1: the older, 2: the newer sample is outside */
     uint8_t kind;                          /* below */
@@ -167,13 +204,14 @@ static inline float largest(const float a[3],const float b[3]) {
 }
 /* What a Catmull-Rom kernel adds to the bilinear sample s at x,y. It is zero
  * on whole pixels. */
-static void detail_at(const uint8_t *im,int w,int h,float x,float y,const float s[3],float out[3]) {
+static float detail_at(const uint8_t *im,int w,int h,float x,float y,const float s[3],float out[3]) {
     float l[3],r[3],u[3],d[3];
     colour_at(im,w,h,x-1,y,l); colour_at(im,w,h,x+1,y,r);
     colour_at(im,w,h,x,y-1,u); colour_at(im,w,h,x,y+1,d);
     float fx=x-0.5f-floorf(x-0.5f),fy=y-0.5f-floorf(y-0.5f);
     fx*=1-fx; fy*=1-fy;
     for(int c=0;c<3;c++)out[c]=fx*(s[c]-0.5f*(l[c]+r[c]))+fy*(s[c]-0.5f*(u[c]+d[c]));
+    return fmaxf(fx,fy);
 }
 static void pixel_features(const Motion *m,int x,int y,float f,float e[PIXEL],Pixel *q) {
     const int w=m->w,h=m->h;
@@ -196,8 +234,8 @@ static void pixel_features(const Motion *m,int x,int y,float f,float e[PIXEL],Pi
     if(v[0]==v[2] && v[1]==v[3]) { /* the flow stage stores one layer twice */
         q->kind=q->out0 || largest(q->old0,q->new0)>0.02f?SINGLE:AGREED;
         q->front=false;
-        detail_at(older,w,h,ax,ay,q->old0,q->detail[0]);
-        detail_at(newer,w,h,bx,by,q->new0,q->detail[1]);
+        q->kernel[0]=detail_at(older,w,h,ax,ay,q->old0,q->detail[0]);
+        q->kernel[1]=detail_at(newer,w,h,bx,by,q->new0,q->detail[1]);
         return;
     }
     q->kind=LAYERED;
@@ -227,11 +265,11 @@ static void pixel_features(const Motion *m,int x,int y,float f,float e[PIXEL],Pi
     e[14]=covered(differ,left[2],left[3]); e[15]=covered(differ,left[3],left[2]);
     q->front=r1+0.0125f<r0;
     if(q->front) {
-        detail_at(older,w,h,cx,cy,q->old1,q->detail[0]);
-        detail_at(newer,w,h,dx,dy,q->new1,q->detail[1]);
+        q->kernel[0]=detail_at(older,w,h,cx,cy,q->old1,q->detail[0]);
+        q->kernel[1]=detail_at(newer,w,h,dx,dy,q->new1,q->detail[1]);
     } else {
-        detail_at(older,w,h,ax,ay,q->old0,q->detail[0]);
-        detail_at(newer,w,h,bx,by,q->new0,q->detail[1]);
+        q->kernel[0]=detail_at(older,w,h,ax,ay,q->old0,q->detail[0]);
+        q->kernel[1]=detail_at(newer,w,h,bx,by,q->new0,q->detail[1]);
     }
 }
 /* The colour from the decisions z and the state s. With `truth`, the mean
@@ -246,7 +284,10 @@ static float compose(const Pixel *q,float f,const float z[DECISIONS],const float
     if(q->out0==1)t0=1; else if(q->out0==2)t0=-1;
     if(q->out1==1)t1=1; else if(q->out1==2)t1=-1;
     const float w0=f+(t0>0?t0*(1-f):t0*f),w1=f+(t1>0?t1*(1-f):t1*f);
-    const float share=q->front?m:1-m,*detail=(q->front?w1:w0)<0.5f?q->detail[0]:q->detail[1];
+    const float share=q->front?m:1-m;
+    const int source=(q->front?w1:w0)<0.5f?0:1;
+    static const float zero[3]={0};
+    const float *detail=q->kernel[source]*(share*gain)>0.002f?q->detail[source]:zero;
     float loss=0,gm=0,g0=0,g1=0,gb=0,gg=0;
     for(int c=0;c<3;c++) {
         const float a=q->old0[c]+(q->new0[c]-q->old0[c])*w0,b=q->old1[c]+(q->new1[c]-q->old1[c])*w1;
@@ -265,8 +306,8 @@ static float compose(const Pixel *q,float f,const float z[DECISIONS],const float
     g1*=t1>0 || (t1==0 && g1<0)?1-f:f;
     if(q->out0==1 || q->out0==2)g0=0;
     if(q->out1==1 || q->out1==2)g1=0;
-    /* No gradient that pushes a saturated value further out. */
-#define HELD(g,v,low,high) (((v)<(low) && (g)>0) || ((v)>(high) && (g)<0)?0:(g))
+    /* The derivative of a clamped decision vanishes outside its range. */
+#define HELD(g,v,low,high) ((v)<(low) || (v)>(high)?0:(g))
     memset(dz,0,DECISIONS*sizeof(float)); memset(ds,0,STATE*sizeof(float));
     ds[2]=HELD(gg,s[2],-1.f,1.f);
     if(q->kind==SINGLE)ds[3]=HELD(gb,s[3],0.f,1.f);
@@ -278,7 +319,11 @@ static float compose(const Pixel *q,float f,const float z[DECISIONS],const float
 /* ---- Convolutions on planar tensors with repeated edges ---- */
 typedef struct Region { int x,y,w,h; } Region; /* pixels, all multiples of 4 */
 typedef struct Work { /* tensors and gradients of one region */
-    size_t cap;
+    size_t cap,pad_cap,changed;
+    /* The gradient check freezes the current rounding errors so that the
+     * local numerical derivative of each storage operation is one. */
+    float *round_error;
+    bool frozen;
     float *x,*h[3],*s[3],*up,*px,*hp,*z;     /* features, hidden, states, upsampled, pixel, hidden, decisions */
     float *gh[3],*gs[3],*gup,*ghp,*gz;
     float *pad,*gpad;
@@ -287,6 +332,12 @@ typedef struct Work { /* tensors and gradients of one region */
 static void *grow(void *p,size_t n) { free(p); p=malloc(n); if(!p) { fputs("out of memory\n",stderr); exit(1); } return p; }
 static void work_reserve(Work *k,int w,int h) {
     const size_t full=(size_t)w*(size_t)h,quarter=full/16,padded=(size_t)(w/4+4)*(size_t)(h/4+4),f=sizeof(float);
+    /* Equal areas can have different perimeters at the dilated block. */
+    if(k->pad_cap<padded) {
+        k->pad=grow(k->pad,padded*STATE*f);
+        k->gpad=grow(k->gpad,padded*STATE*f);
+        k->pad_cap=padded;
+    }
     if(k->cap>=full)return;
     k->cap=full;
     k->x=grow(k->x,quarter*EVIDENCE*f);
@@ -298,7 +349,6 @@ static void work_reserve(Work *k,int w,int h) {
     k->px=grow(k->px,full*(PIXEL+STATE)*f);
     k->hp=grow(k->hp,full*HIDDEN*f); k->ghp=grow(k->ghp,full*HIDDEN*f);
     k->z=grow(k->z,full*DECISIONS*f); k->gz=grow(k->gz,full*DECISIONS*f);
-    k->pad=grow(k->pad,padded*STATE*f); k->gpad=grow(k->gpad,padded*STATE*f);
     k->pixel=grow(k->pixel,full*sizeof(Pixel));
 }
 static void work_free(Work *k) {
@@ -426,6 +476,19 @@ static void upsample_back(const float *gup,float *gs,int w,int h) {
     }
 }
 
+static void store_state(Work *k,int b,size_t n) {
+    float *s=k->s[b];
+    if(!k->round_error) {
+        for(size_t i=0;i<n;i++)s[i]=half(s[i]);
+        return;
+    }
+    float *error=k->round_error+(size_t)b*n;
+    for(size_t i=0;i<n;i++) {
+        if(!k->frozen)error[i]=half(s[i])-s[i];
+        s[i]+=error[i];
+    }
+}
+
 /* ---- The network on one region of a pair ---- */
 /* Decisions and pixels of the region stay in k. evidence_map holds the
  * features of the whole picture for this phase, EVIDENCE per 4x4 pixels. */
@@ -440,11 +503,15 @@ static void network_forward(Work *k,const Motion *m,const Map *evidence_map,floa
     convolve(&CONV[ENCODE],weights,k->x,k->h[0],w,h,NULL);
     leaky(k->h[0],quarter*WIDTH);
     convolve(&CONV[REDUCE],weights,k->h[0],k->s[0],w,h,NULL);
+    /* Every state crosses an RGBA16F attachment. Backward passes its
+     * gradient through as the identity, including the skip connection. */
+    store_state(k,0,quarter*STATE);
     for(int b=0;b<blocks;b++) {
         convolve(&CONV[SPREAD0+2*b],weights,k->s[b],k->h[b+1],w,h,k->pad);
         leaky(k->h[b+1],quarter*WIDTH);
         convolve(&CONV[MERGE0+2*b],weights,k->h[b+1],k->s[b+1],w,h,NULL);
         for(size_t i=0;i<quarter*STATE;i++)k->s[b+1][i]+=k->s[b][i];
+        store_state(k,b+1,quarter*STATE);
     }
     upsample(k->s[blocks],k->up,r.w,r.h);
     memcpy(k->px+full*PIXEL,k->up,full*STATE*sizeof(float));
@@ -467,7 +534,12 @@ static double network_backward(Work *k,const uint8_t *truth,const uint8_t *marke
     const size_t quarter=(size_t)w*(size_t)h,full=(size_t)r.w*(size_t)r.h;
     memset(k->gz,0,full*DECISIONS*sizeof(float));
     memset(k->gup,0,full*STATE*sizeof(float));
-    const float scale=1.f/(float)(inner.w*inner.h);
+    size_t changed=0;
+    for(int y=inner.y;y<inner.y+inner.h;y++)for(int x=inner.x;x<inner.x+inner.w;x++)
+        changed+=k->pixel[(size_t)y*(size_t)r.w+(size_t)x].kind!=STILL;
+    k->changed=changed;
+    if(!changed)return 0;
+    const float scale=1.f/(float)changed;
     double loss=0;
     for(int y=inner.y;y<inner.y+inner.h;y++)for(int x=inner.x;x<inner.x+inner.w;x++) {
         const size_t i=(size_t)y*(size_t)r.w+(size_t)x;
@@ -524,7 +596,7 @@ static void network_image(const Work *k,const Motion *m,float f,Region r,uint8_t
         for(int j=0;j<STATE;j++)s[j]=k->up[(size_t)j*full+i];
         compose(q,f,z,s,c,NULL,0,NULL,NULL);
         for(int j=0;j<3;j++)o[j]=(uint8_t)(fclamp(c[j],0,1)*255.f+0.5f);
-        o[3]=255;
+        o[3]=m->newer.rgba[4*((size_t)(r.y+y)*(size_t)m->w+(size_t)(r.x+x))+3];
     }
 }
 /* Features of the whole picture for one phase. */

@@ -34,12 +34,12 @@ and limitations.
 
 The network has 2184 parameters. tools/train_cnn.c trains it from random
 numbers on procedural scenes with exact motion, so nothing in it comes from
-another interpolator. On held-out scenes, with the same motion vectors, the
-error of the changed pixels is 2.77 of 255 steps instead of 4.74 with the fixed
-rules it replaces, and the PSNR 31.2 dB instead of 28.1 dB (mode 1). Train it
-again, or continue on your own recordings:
+another interpolator. On 96 held-out procedural scenes in mode 1, the network
+averaged 2.69 steps of error on changed pixels and 31.35 dB PSNR overall.
+The fixed rules scored 4.64 steps and 28.21 dB on the same motion vectors.
+You can train from scratch or continue on your own recordings.
 
-    cc -O3 -march=native -ffast-math -fopenmp tools/train_cnn.c -o train_cnn -lm
+    cc -O3 -march=native -fopenmp tools/train_cnn.c -o train_cnn -lm
     ./train_cnn                                      # from scratch
     ./train_cnn --from tools/weights.txt --steps 6000 --rate 5e-4 \
                 --clip play.rgb:1280x720             # continue on 60 fps footage

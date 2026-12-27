@@ -11,16 +11,24 @@ target_include_directories(vkfi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}" "${VULKA
 set(VKFI_SPIRV)
 function(vkfi_spirv source output)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv")
+  set(extra)
+  if(output MATCHES "_control$")
+    set(extra "${CMAKE_CURRENT_SOURCE_DIR}/test_filter.glsl")
+  endif()
   add_custom_command(OUTPUT "${out}"
     COMMAND "${GLSLANG}" --target-env vulkan1.2 -V ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${out}"
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.2 "${out}"
-    DEPENDS "${source}" VERBATIM)
+    DEPENDS "${source}" ${extra} VERBATIM)
   set(VKFI_SPIRV ${VKFI_SPIRV} "${out}" PARENT_SCOPE)
 endfunction()
 foreach(stage frame_pyramid frame_search frame_refine frame_propagate frame_objects
               frame_filter frame_flow frame_context frame_network frame_midpoint)
   vkfi_spirv(${stage}.frag ${stage})
   vkfi_spirv(${stage}.frag ${stage}_mixed -DVKFI_MIXED_PRECISION=1)
+endforeach()
+# Controls for isolating sampler precision from search/refine arithmetic.
+foreach(stage frame_search frame_refine)
+  vkfi_spirv(${stage}.frag ${stage}_control -DVKFI_FILTER_CONTROL=1)
 endforeach()
 vkfi_spirv(test_fullscreen.vert test_fullscreen)
 add_custom_target(vkfi_shaders ALL DEPENDS ${VKFI_SPIRV})
@@ -52,7 +60,7 @@ if(VKFI_TRAINER)
   add_executable(train-cnn tools/train_cnn.c)
   target_compile_features(train-cnn PRIVATE c_std_11)
   if(NOT MSVC)
-    target_compile_options(train-cnn PRIVATE -O3 -ffast-math)
+    target_compile_options(train-cnn PRIVATE -O3)
     target_link_libraries(train-cnn PRIVATE m)
     include(CheckCCompilerFlag)
     foreach(flag -march=native -mcpu=native) # not every compiler takes both

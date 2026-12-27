@@ -32,7 +32,9 @@ vkfi_create builds the whole set in one device-local allocation:
 * The `_mixed` builds (`-DVKFI_MIXED_PRECISION=1`) need the Vulkan
   `shaderFloat16` feature enabled on the device. Each stage can use either
   build. Coordinates and vector arithmetic stay in FP32. Mixed shaders use
-  FP16 for sampled values, matching costs, the network and blending.
+  FP16 for most sampled values, matching costs, the network and blending.
+  The object search accumulates low-contrast dot products and computes
+  normalizers in FP32.
 * Optionally set `preferred_fragments` to a second VkfiShaders. Each
   non-null fragment module is tried first with the default vertex shader.
   Missing or failed overrides use the matching default stage. Bit VKFI_x of
@@ -127,9 +129,9 @@ The search range, the sampling and the size of every field are not smaller
 than before. The savings come from packed luma (four samples per read), from
 least-squares steps instead of trying neighbours, from skipping vectors that
 were tried already, and from a 1/32 search that visits every second
-displacement and then all neighbours of the best instead of all 169. Trying
-all 169 gives no better image: the mean error on the held-out scenes below is
-2.79 then, and 2.77 without (mode 1).
+displacement and then all neighbours of the best. In a mode 1 comparison
+before the packed-edge and state-storage changes, the mean error was 2.79
+for all 169 displacements and 2.77 for the smaller search.
 
 A tile searches for a small object only where its vector fails next to
 scenery that fits: 3% of the 1/16 field on average, 25% in the worst scene.
@@ -289,14 +291,17 @@ Multiply-adds per output pixel:
 In the scenes counted above 23% of the pixels have two motions (36% in mode
 2, whose tiles are larger). The others are unchanged or have one.
 
-Weights are literals in the shaders and every intermediate value is a vector
-in a register. No stage has a local array, an indexed vector or a shared
-buffer, so none needs scratch memory: compiled for a Maxwell GPU (Mesa's NAK,
-the architecture of the Nintendo Switch) all ten stages in both precisions
-report 0 bytes. In half precision the features stay within +-1.5, no sum in
-the network can exceed 23,500 with the weights shipped here and no denominator
-in any stage is below 0.0016, so nothing overflows or depends on subnormal
-numbers.
+The shader weights are literals. All ten stages avoid local arrays, dynamic
+vector indexing and shared buffers in both precision variants. Native register
+allocation and spills still depend on the target compiler.
+
+The maximum finite binary16 magnitude is 65,504. The smallest positive
+normal is 2^-14 and the smallest positive subnormal is 2^-24. In the object
+search the 1.05 centre bonus can admit a patch whose total contrast is below
+0.16. The wider patch has no fixed lower bound on nonzero energy. Both
+normalizations use FP32 dot products and guard zero energy. Filtering,
+accumulation and flushing of subnormals can still differ by device. A finite
+weight file alone gives no bound on all intermediate activations.
 
 ## Phases and occlusion
 
@@ -319,26 +324,39 @@ one at p + (1-f)*v for the background and the foreground vector.
   the strip that a pan uncovers comes from the frame that shows it.
 * Reading between pixels blurs. The detail that a Catmull-Rom kernel keeps
   is added back from the sample that counts most, scaled by the network.
-  On whole-pixel motion there is nothing to add and nothing is read.
+  Both paths skip this read when the largest axis coefficient after gain
+  and layer weighting is at most 0.002. The final fallback blend attenuates
+  detail once.
 * Alpha is the newer frame's.
 
 ## Training
 
-tools/train_cnn.c is the complete training code: C11, OpenMP, no other
-dependency. It makes its own data, runs the real motion passes on it
+The C11 trainer in tools/train_cnn.c uses POSIX file operations for export
+and optionally OpenMP for parallelism. It makes its own data, runs the real motion passes on it
 (tools/motion.h repeats the shaders step by step, and test-gpu compares the
 two), trains with hand-written gradients and exports the weights.
 
-    cc -O3 -march=native -ffast-math -fopenmp tools/train_cnn.c -o train_cnn -lm
+    cc -O3 -march=native -fopenmp tools/train_cnn.c -o train_cnn -lm
     ./train_cnn
 
 or `cmake -S . -B build -DVKFI_TRAINER=ON` and `build/train-cnn`, both run
 in the repository. On Apple silicon with Homebrew's libomp:
 
-    clang -O3 -ffast-math -Xpreprocessor -fopenmp tools/train_cnn.c -o train_cnn \
+    clang -O3 -Xpreprocessor -fopenmp tools/train_cnn.c -o train_cnn \
         -I$(brew --prefix libomp)/include -L$(brew --prefix libomp)/lib -lomp
 
-Without the OpenMP options it runs on one core.
+Without the OpenMP options it runs on one core. Use the default IEEE
+floating-point semantics for finite checks and reproducible coordinates.
+
+    ./train_cnn --check-grad
+    ./train_cnn --from tools/weights.txt --steps 0
+
+The first command checks all 2,184 parameters on a small deterministic
+fixture with both residual blocks. The forward pass rounds the context and
+each residual output to RGBA16F. Backpropagation treats storage as an
+identity. To check that derivative, the central differences hold each
+rounding error fixed at its unperturbed value. The second command evaluates
+the supplied weights without writing any files.
 
 The pairs are stacks of up to seven layers with exact motion: a background
 under pans of 0.6 to 130 pixels, zoom, roll, shear or perspective, up to four
@@ -349,26 +367,29 @@ broadband surfaces, stripes and fences, bricks, foliage, paving, smooth
 shading, panels and grain. One pair in ten is a cut or a turn beyond the
 search range. Nothing is shared with test_gpu.c.
 
-The loss is the mean Charbonnier error of the changed pixels against the
-exact picture at phase 1/3, 1/2 or 2/3. Pixels that occlusion decides count
-three times: they are few, but they are the edges of everything that moves.
-Adam, 32 crops of 128x128 pixels per step, a peak rate of 3e-3 with warm-up
-and a cosine to zero, weight decay 1e-4. The default 12000 steps took about
-an hour on four x86 cores that also had other work. The same build, options
-and seed give the same weights, whatever the number of threads.
+The loss divides the summed per-pixel Charbonnier error by the number of
+changed pixels in the batch. Still pixels contribute neither loss nor
+gradient. The target phase is 1/3, 1/2 or 2/3. Occlusion pixels receive
+three times the weight in the numerator.
+Adam uses 32 crops of 128x128 pixels per step, a peak rate of 3e-3 and
+weight decay of 1e-4. A linear warm-up leads into a cosine decay to exactly
+zero at the final step. A one-step run uses the peak rate. The same build,
+options and seed give the same weights, whatever the number of threads.
 
-Error on 96 held-out scenes per mode, whose 12 textures (mazes, weaves,
-shards) are not used in training, with the network and with the fixed
-rules of 184bfa9 on the same vectors:
+The following results use the supplied weights and 96 held-out procedural
+scenes per mode. Training excludes all 12 held-out textures (mazes, weaves
+and shards). Each baseline uses the same motion vectors. The evaluation ran
+on arm64 macOS with Clang 23.1.5, `-O3 -mcpu=native -fopenmp`, four threads
+and `--from tools/weights.txt --steps 0`.
 
 | mode | | error | PSNR | hidden | objects | zoom, roll | gradient | stuck | cuts |
 |------|-|-------|------|--------|---------|------------|----------|-------|------|
-| 0 | network | 2.78 | 31.2 dB | 8.21 | 5.00 | 2.91 | 94% | 0.8% | 0.33 |
-| 0 | 184bfa9 rules | 4.74 | 28.1 dB | 11.18 | 9.21 | 4.68 | 92% | 3.6% | 4.24 |
-| 1 | network | 2.77 | 31.2 dB | 8.24 | 4.97 | 2.91 | 94% | 0.8% | 0.59 |
-| 1 | 184bfa9 rules | 4.74 | 28.1 dB | 11.18 | 9.21 | 4.68 | 92% | 3.6% | 4.24 |
-| 2 | network | 2.84 | 31.1 dB | 7.62 | 5.70 | 3.10 | 93% | 0.9% | 0.50 |
-| 2 | 184bfa9 rules | 5.11 | 27.6 dB | 10.70 | 11.23 | 5.53 | 94% | 4.3% | 3.88 |
+| 0 | network | 2.702 | 31.37 dB | 8.031 | 5.171 | 2.890 | 93.9% | 0.61% | 0.367 |
+| 0 | 184bfa9 rules | 4.637 | 28.21 dB | 10.940 | 9.408 | 4.627 | 92.1% | 3.62% | 4.451 |
+| 1 | network | 2.687 | 31.35 dB | 8.051 | 5.129 | 2.891 | 94.0% | 0.61% | 0.667 |
+| 1 | 184bfa9 rules | 4.637 | 28.21 dB | 10.940 | 9.408 | 4.627 | 92.1% | 3.62% | 4.451 |
+| 2 | network | 2.781 | 31.27 dB | 7.765 | 5.876 | 3.116 | 93.4% | 0.80% | 0.585 |
+| 2 | 184bfa9 rules | 5.065 | 27.65 dB | 10.785 | 11.346 | 5.539 | 94.0% | 4.32% | 4.177 |
 
 Errors are means over the changed pixels in 8-bit steps, PSNR is over the whole
 picture. "Hidden" are pixels whose surface one real frame does not show,
@@ -386,9 +407,22 @@ multiples of 4, and continue from the shipped weights with a lower rate:
 
 Every second frame pairs up for 30 to 60 fps (phase 1/2) and every third for
 20 to 60 fps (phases 1/3 and 2/3), and the frames between are the answers.
-`--clip` can be repeated. Repeated frames and cuts are skipped, and the last
-tenth of every clip is never trained on: it is measured at the end, with and
-without the network. A quarter of the pairs stay procedural (`--procedural`
+`--clip` can be repeated. A sequential scan indexes both strides separately
+on each side of the 90% split. The filter uses mean absolute RGB differences
+in 8-bit codes. It rejects adjacent means below 0.2 or above 55, a sixfold
+jump within a window, near-returns to earlier frames, and endpoints with no
+channel change above two codes. These scene-cut tests are heuristics.
+A missing or invalid preceding interval disables the history seed. A clip
+with no valid training windows fails before training.
+
+Held-out tables count distinct windows and targets separately for 30→60
+and 20→60. Each selected 20→60 window contributes both intermediate frames.
+Short tails are never repeated. All modes evaluate the same deterministic
+selection. A zero count indicates no valid held windows for that cadence.
+When `--from` is given the tables include that frozen network and the
+184bfa9 rules on the same inputs.
+
+A quarter of the pairs stay procedural (`--procedural`
 sets the share) so that rare motions are not forgotten. Use footage without
 HUD, or crop it, unless the game composites its HUD after interpolation. A
 pair of 1280x720 takes 21 MB, so the default pool needs about 6.5 GB. A
@@ -400,21 +434,33 @@ smaller `--pool` or `scale=640:360` needs less.
 | --to FILE | tools/weights.txt | where the weights go, `-` for nowhere |
 | --shaders DIR | . | folder of the three shaders to update, `-` for none |
 | --steps N | 12000 | training steps of 32 crops of 128x128 pixels, 0 only measures |
+| --export | off | explicitly write the selected outputs even at zero steps |
+| --check-grad | off | run the finite-difference test and exit without writing |
 | --rate R | 3e-3 | peak learning rate |
 | --clip FILE:WxH | none | raw RGB24 footage at 60 fps, 100 frames or more |
 | --procedural P | 1, 0.25 with clips | share of procedural pairs |
 | --pool N, --fresh N | 384, 1 | pairs kept in memory, new ones per step |
 | --seed N | 1 | another run |
-| --evaluate N | 96 | pairs per mode and table at the end |
+| --evaluate N | 96 | procedural pairs per table and maximum distinct windows per clip and cadence, 0 disables evaluation |
 
 ### Weight format
 
 tools/weights.txt lists every layer: a name, its outputs, inputs, taps and
 dilation, then the weights as decimal values of binary16 numbers. The same
 numbers are written into the shaders between `BEGIN WEIGHTS` and `END WEIGHTS`
-as constants in multiply-add chains. Another trainer, such as a PyTorch
-port on Apple hardware, only has to write this file:
-`./train_cnn --from my.txt --steps 0` measures it and updates the shaders.
+as constants in multiply-add chains. Loading rejects wrong layer shapes,
+nonfinite values, magnitudes above 65,504 and trailing data.
+
+Positive steps export by default. At zero steps even explicit destinations
+stay untouched unless `--export` is present. To export a file from another
+trainer, run `./train_cnn --from my.txt --steps 0 --export`. Use `--to -` to
+skip the weights file or `--shaders -` to skip the shader sources.
+
+All selected files are staged in sibling `.tmp` files before publication.
+The trainer verifies the serialized weights, checks shader markers and
+keeps hard-link backups for rollback on errors. Each rename is atomic.
+A power loss between renames can interrupt the set. Avoid concurrent
+exports and check for leftover `.bak` or `.tmp` files after an interruption.
 
 ## Timing
 
@@ -493,9 +539,14 @@ every image with the known intermediate picture:
 * pans by an odd number of pixels, where every sample falls between pixels:
   gradient kept against a bilinear warp with exact vectors, and overshoot.
 
-The FP32 run also repeats every stage with the CPU copy that the trainer uses,
-from the same input, and compares vectors and image. The mixed run builds
-every image a second time with the FP32 shaders and compares the two.
+The FP32 run compares stages with shared inputs and also runs an independent
+CPU chain with nonzero history at all three phases. It checks state readback,
+alpha, all pixels and changed pixels separately. Search and refinement have
+test-only FP32 interpolation controls compiled from the same shader sources.
+Comparing the controls with native filtering on identical RGBA16F inputs
+isolates sampler differences. The mixed run builds every image a second time
+with the FP32 shaders and compares the two. Both runs exercise fractional
+flow with partial fallback for single and layered motion.
 A second drift check uses an sRGB output in mode 0 or the selected mode.
 
 It also reports how many moving pixels are left showing the newer frame.

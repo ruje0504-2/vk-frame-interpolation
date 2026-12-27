@@ -98,7 +98,7 @@ void main() {
 
     const VALUE none=VALUE(0.0), all_=VALUE(1.0);
     VALUE back=lean(none,ina,inb), r0=error(a,b);
-    VALUE fallback=mix(none,clamp(s.w,none,all_),any(bvec3(r0>VALUE(0.02),!ina,!inb))), share=all_-fallback;
+    VALUE fallback=mix(none,clamp(s.w,none,all_),any(bvec3(r0>VALUE(0.02),!ina,!inb))), share=all_;
     RGB warped=mix(a,b,back);
     // The sample that gives the detail: its picture, place and colour.
     bool old=back<VALUE(0.5);
@@ -166,10 +166,11 @@ void main() {
         old=mix(back,front,top)<VALUE(0.5);
         at=mix(mix(pb,pd,bvec2(top)),mix(pa,pc,bvec2(top)),bvec2(old));
         here=mix(mix(b,d,bvec3(top)),mix(a,c,bvec3(top)),bvec3(old));
-        share=mix(all_-m,m,top)*(all_-fallback);
+        share=mix(all_-m,m,top);
     }
     vec2 t=fract(at-0.5);
-    t*=(1.0-t)*float(share*clamp(VALUE(1.0)+s.z,VALUE(0.0),VALUE(2.0)));
+    t*=1.0-t;
+    t*=float(share*clamp(VALUE(1.0)+s.z,VALUE(0.0),VALUE(2.0)));
     if(max(t.x,t.y)>0.002) {
         RGB across, along;
         vec2 uv=at*texel, low=uv-texel, high=uv+texel;
